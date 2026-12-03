@@ -326,7 +326,7 @@ impl Driver {
                     if let Some(message) = self.take(command) {
                         self.log.record(message.clone());
                         if let Err(e) = self.write(&mut sink, message).await {
-                            return Live::Lost(Some(e));
+                            return self.after_failed_write(sink, stream, e).await;
                         }
                     }
                 }
@@ -354,10 +354,39 @@ impl Driver {
                     }
                     let ping = Message::Text(self.log.ping(now).into());
                     if let Err(e) = self.write(&mut sink, ping).await {
-                        return Live::Lost(Some(e));
+                        return self.after_failed_write(sink, stream, e).await;
                     }
                 }
                 () = self.events.closed(), if !self.commands_open => {}
+            }
+        }
+    }
+
+    /// A write failed, so the connection is going. A server that ends the
+    /// stream sends its reason and then closes, and a write can lose to the
+    /// close while the reason sits unread. So what it sent is read first, for
+    /// up to a ping interval, and the connection counts as lost only after.
+    async fn after_failed_write(
+        &mut self,
+        sink: WsSink,
+        mut stream: WsStream,
+        error: Error,
+    ) -> Live {
+        let until = Instant::now() + self.ping_interval;
+        loop {
+            match tokio::time::timeout_at(until, stream.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => match self.received(&text) {
+                    Flow::Continue => {}
+                    Flow::End { close: true } => {
+                        close(sink).await;
+                        return Live::Over;
+                    }
+                    Flow::End { close: false } => return Live::Over,
+                },
+                Ok(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) | Err(_) => {
+                    return Live::Lost(Some(error));
+                }
+                Ok(Some(Ok(_))) => {}
             }
         }
     }

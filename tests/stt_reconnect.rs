@@ -241,3 +241,32 @@ async fn dropping_the_session_ends_the_audio_once_and_closes_with_1000() {
         other => panic!("expected the 1000 close, got {other:?}"),
     }
 }
+
+/// A server that ends the stream says why and closes. Both halves report
+/// that reason, so a caller that writes before it reads learns it too.
+#[tokio::test]
+async fn both_halves_report_why_the_server_ended_the_stream() {
+    let server = Server::start().await;
+    let client = Client::new("sk-test").with_stt_url(url::Url::parse(&server.url).unwrap());
+    let serving = tokio::spawn(async move {
+        let (mut ws, _) = server.open().await;
+        next_frame(&mut ws).await;
+        send_json(&mut ws, r#"{"error_code":503,"error_message":"the service is unavailable"}"#)
+            .await;
+    });
+
+    let (mut sink, mut events) = client.connect_stt(&config()).await.unwrap().split();
+    let writing = tokio::spawn(async move {
+        loop {
+            if let Err(error) = sink.send_audio(vec![0; 640]).await {
+                return error;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let error = next(&mut events).await.unwrap().expect_err("the server ended the stream");
+    assert_eq!(error.api().map(|e| e.code), Some(503), "{error:?}");
+    let error = tokio::time::timeout(WAIT, writing).await.unwrap().unwrap();
+    assert_eq!(error.api().map(|e| e.code), Some(503), "{error:?}");
+    serving.await.unwrap();
+}
