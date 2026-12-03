@@ -150,7 +150,8 @@ impl ApiError {
     /// some validation failures, so it defaults to 0 rather than rejecting
     /// the frame.
     pub(crate) fn from_frame(fields: FrameError) -> Option<Self> {
-        if fields.error_code.is_none() && fields.error_message.is_none() {
+        // A code of zero is not an error.
+        if fields.error_code.is_none_or(|code| code == 0) && fields.error_message.is_none() {
             return None;
         }
         Some(Self {
@@ -242,6 +243,11 @@ pub enum Error {
     #[error("connection closed")]
     Closed,
 
+    /// A realtime stream with reconnect on lost its connection and could not
+    /// be continued on a new one. A fresh session can still be started.
+    #[error("the stream could not be continued: {0}")]
+    StreamLost(String),
+
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
@@ -285,7 +291,8 @@ impl Error {
             | Error::ConnectTimeout { .. }
             | Error::WebSocket(_)
             | Error::Http(_)
-            | Error::Closed => true,
+            | Error::Closed
+            | Error::StreamLost(_) => true,
             Error::Api(e) => e.is_retryable(),
             Error::Shared(inner) => inner.is_retryable(),
             _ => false,
@@ -320,6 +327,12 @@ mod tests {
             error_message: message.map(str::to_owned),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_zero_code_without_a_message_is_not_an_error() {
+        assert!(ApiError::from_frame(frame(Some(0), None)).is_none());
+        assert!(ApiError::from_frame(frame(Some(503), None)).is_some());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The realtime websocket APIs: speech-to-text sessions and text-to-speech
 //! streams. This module holds the connect and framing plumbing they share.
 
+pub(crate) mod resume;
 pub mod stt;
 pub mod tts;
 pub mod tts_multi;

@@ -6,6 +6,7 @@ use url::Url;
 
 use crate::endpoint::{Endpoints, Region, strip_version_segment};
 use crate::error::{Error, Result};
+use crate::realtime::resume::Resume;
 use crate::realtime::stt::{SttConfig, SttSession};
 use crate::realtime::tts::{TtsConfig, TtsSession};
 use crate::realtime::tts_multi::TtsConnection;
@@ -182,7 +183,11 @@ impl Client {
         config.validate()?;
         let mut conn = self.connect(&self.endpoints.stt_ws).await?;
         conn.send_json(config).await?;
-        Ok(SttSession::new(conn, config))
+        let resume = config.enable_reconnect.then(|| Resume {
+            api_key: self.api_key.clone(),
+            connect_budget: self.timeouts.connect,
+        });
+        Ok(SttSession::new(conn, config, resume))
     }
 
     /// Open a realtime synthesis stream on a connection of its own.

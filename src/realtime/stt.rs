@@ -6,9 +6,11 @@ use std::task::{Context as TaskContext, Poll, ready};
 use bytes::Bytes;
 use futures_util::{SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
-use super::{Connection, WsSink, WsStream, poll_text, send_json, send_static};
+use super::resume::{self, Resume};
+use super::{Connection, WsSink, WsStream, poll_text};
 use crate::error::{ApiError, Error, FrameError, Result};
 use crate::types::{AudioFormat, Context, Marker, Token, TranslationConfig, is_false};
 
@@ -41,6 +43,10 @@ pub struct SttConfig {
     pub enable_endpoint_detection: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub enable_agent_text_input: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub enable_reconnect: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_endpoint_delay_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,6 +75,8 @@ impl SttConfig {
             enable_speaker_diarization: false,
             enable_endpoint_detection: false,
             enable_agent_text_input: false,
+            enable_reconnect: false,
+            idle_timeout_ms: None,
             max_endpoint_delay_ms: None,
             endpoint_latency_adjustment_level: None,
             endpoint_sensitivity: None,
@@ -158,6 +166,33 @@ impl SttConfig {
         self
     }
 
+    /// Continue the session on a new connection when this one drops, with
+    /// nothing lost or repeated.
+    ///
+    /// The session then pings the server to notice a drop within seconds,
+    /// keeps what a pong has not confirmed so it can send it again, and
+    /// passes on an [`Event`] with `reconnected` set once a drop is repaired.
+    /// Sending never fails for a drop: what is sent meanwhile goes out once
+    /// the stream is continued. A drop that cannot be repaired ends the
+    /// events with [`Error::StreamLost`] or the server's refusal.
+    ///
+    /// With this on, only a normal close ends the stream on the server.
+    /// Dropping both halves of the session sends it; a process that dies
+    /// leaves the stream open, and billed, for the idle timeout.
+    pub fn with_reconnect(mut self, on: bool) -> Self {
+        self.enable_reconnect = on;
+        self
+    }
+
+    /// How long the server keeps the session when nothing arrives, between
+    /// 3000 and 20000 ms; 20000 when unset. With reconnect on it is also how
+    /// long a dropped stream waits to be continued, and the pings are paced
+    /// by it.
+    pub fn with_idle_timeout_ms(mut self, ms: Option<u32>) -> Self {
+        self.idle_timeout_ms = ms;
+        self
+    }
+
     /// Upper bound on how long the server waits after speech stops before it
     /// emits `<end>`.
     pub fn with_max_endpoint_delay_ms(mut self, ms: Option<u32>) -> Self {
@@ -193,6 +228,15 @@ impl SttConfig {
                 self.audio_format
             )));
         }
+        // Checked here rather than left to the server: the pings are paced
+        // by it.
+        if let Some(ms) = self.idle_timeout_ms
+            && !(3_000..=20_000).contains(&ms)
+        {
+            return Err(Error::InvalidInput(format!(
+                "idle_timeout_ms must be between 3000 and 20000, got {ms}"
+            )));
+        }
         Ok(())
     }
 }
@@ -211,6 +255,10 @@ pub struct Event {
     /// The session is over; the server closes the connection next.
     #[serde(default)]
     pub finished: bool,
+    /// The connection dropped and the stream was continued on a new one.
+    /// Only with reconnect on, and such an event carries nothing else.
+    #[serde(default)]
+    pub reconnected: bool,
 }
 
 impl Event {
@@ -225,58 +273,98 @@ impl Event {
     }
 }
 
-/// An event as it arrives, error fields included, so a frame is decoded once
-/// whether it turns out to be an event or an error.
+/// A frame as it arrives, error and reconnect fields included, so it is
+/// decoded once whatever it turns out to be.
 #[derive(Deserialize)]
-struct Frame {
+pub(super) struct Frame {
+    /// Set on the protocol's own messages, which are not results.
+    #[serde(rename = "type")]
+    pub(super) kind: Option<String>,
+    /// The response's place in the stream, with reconnect on.
+    pub(super) seq: Option<u64>,
+    /// The ping a pong answers.
+    pub(super) id: Option<u64>,
+    pub(super) reconnect_token: Option<String>,
+    pub(super) reconnect_url: Option<String>,
+    /// How many of our messages the server had, in a `reconnected` reply.
+    pub(super) last_request: Option<u64>,
     #[serde(default)]
     tokens: Vec<Token>,
     final_audio_proc_ms: Option<u64>,
     total_audio_proc_ms: Option<u64>,
     #[serde(default)]
-    finished: bool,
+    pub(super) finished: bool,
     error_code: Option<u64>,
-    error_type: Option<String>,
+    pub(super) error_type: Option<String>,
     error_message: Option<String>,
     request_id: Option<String>,
 }
 
-/// Decode one server frame. An error frame becomes `Error::Api`, so callers
-/// never inspect events for `error_code` themselves.
-fn parse_event(raw: &str) -> Result<Event> {
-    let frame: Frame = serde_json::from_str(raw)?;
-    let error = FrameError {
-        error_code: frame.error_code,
-        error_type: frame.error_type,
-        error_message: frame.error_message,
-        request_id: frame.request_id,
-    };
-    if let Some(error) = ApiError::from_frame(error) {
-        return Err(error.into());
+impl Frame {
+    /// The event, or `Error::Api` for an error frame, so callers never
+    /// inspect events for `error_code` themselves.
+    pub(super) fn into_event(self) -> Result<Event> {
+        let error = FrameError {
+            error_code: self.error_code,
+            error_type: self.error_type,
+            error_message: self.error_message,
+            request_id: self.request_id,
+        };
+        if let Some(error) = ApiError::from_frame(error) {
+            return Err(error.into());
+        }
+        Ok(Event {
+            tokens: self.tokens,
+            final_audio_proc_ms: self.final_audio_proc_ms,
+            total_audio_proc_ms: self.total_audio_proc_ms,
+            finished: self.finished,
+            reconnected: false,
+        })
     }
-    Ok(Event {
-        tokens: frame.tokens,
-        final_audio_proc_ms: frame.final_audio_proc_ms,
-        total_audio_proc_ms: frame.total_audio_proc_ms,
-        finished: frame.finished,
-    })
+}
+
+/// Decode one server frame.
+fn parse_event(raw: &str) -> Result<Event> {
+    serde_json::from_str::<Frame>(raw)?.into_event()
 }
 
 /// One realtime transcription session. Split it to run the audio pump and the
 /// event reader as independent tasks.
 pub struct SttSession {
-    conn: Connection,
+    link: Link,
     agent_text: bool,
 }
 
+/// Where a session's messages go: the socket itself, or, with reconnect on,
+/// the task that owns the socket and replaces it when it drops.
+enum Link {
+    Direct(Box<Connection>),
+    Driven(mpsc::Sender<Message>, mpsc::UnboundedReceiver<Result<Event>>),
+}
+
 impl SttSession {
-    pub(crate) fn new(conn: Connection, config: &SttConfig) -> Self {
-        Self { conn, agent_text: config.enable_agent_text_input }
+    /// With `resume`, hands the connection to the task that continues the
+    /// stream across drops. Must run inside a Tokio runtime.
+    pub(crate) fn new(conn: Connection, config: &SttConfig, resume: Option<Resume>) -> Self {
+        let link = match resume {
+            Some(resume) => {
+                let (commands, events) = resume::spawn(conn, config.idle_timeout_ms, resume);
+                Link::Driven(commands, events)
+            }
+            None => Link::Direct(Box::new(conn)),
+        };
+        Self { link, agent_text: config.enable_agent_text_input }
     }
 
     pub fn split(self) -> (AudioSink, EventStream) {
-        let (sink, stream) = self.conn.into_split();
-        (AudioSink { sink, agent_text: self.agent_text }, EventStream { stream })
+        let (out, inbound) = match self.link {
+            Link::Direct(conn) => {
+                let (sink, stream) = conn.into_split();
+                (Out::Direct(sink), Inbound::Direct(stream))
+            }
+            Link::Driven(commands, events) => (Out::Driven(commands), Inbound::Driven(events)),
+        };
+        (AudioSink { out, agent_text: self.agent_text }, EventStream { inbound })
     }
 }
 
@@ -289,26 +377,35 @@ struct AgentText<'a> {
 
 /// The outbound half: audio frames and control messages.
 ///
-/// The server closes a session that receives nothing for about 20 seconds.
-/// While no audio is flowing, send [`keepalive`](Self::keepalive) every few
-/// seconds from the task that owns the sink.
+/// The server closes a session that receives nothing for about 20 seconds
+/// (the idle timeout). While no audio is flowing, send
+/// [`keepalive`](Self::keepalive) every few seconds from the task that owns
+/// the sink.
+///
+/// With reconnect on, dropping the sink ends the audio as
+/// [`finish`](Self::finish) does, and a send fails only once the stream is
+/// over, with [`Error::Closed`]; the events say why.
 pub struct AudioSink {
-    sink: WsSink,
+    out: Out,
     agent_text: bool,
+}
+
+enum Out {
+    Direct(WsSink),
+    Driven(mpsc::Sender<Message>),
 }
 
 impl AudioSink {
     /// Send one chunk of audio in the format the config declared. A
     /// `Vec<u8>` or `Bytes` is sent without copying.
     pub async fn send_audio(&mut self, audio: impl Into<Bytes>) -> Result<()> {
-        self.sink.send(Message::Binary(audio.into())).await?;
-        Ok(())
+        self.send(Message::Binary(audio.into())).await
     }
 
     /// Finalize outstanding non-final tokens while keeping the session open.
     /// The server answers with a `<fin>` marker token once it has drained.
     pub async fn finalize(&mut self) -> Result<()> {
-        send_static(&mut self.sink, r#"{"type":"finalize"}"#).await
+        self.send_static(r#"{"type":"finalize"}"#).await
     }
 
     /// [`finalize`](Self::finalize), telling the server how much silence
@@ -320,11 +417,11 @@ impl AudioSink {
             r#type: &'static str,
             trailing_silence_ms: u32,
         }
-        send_json(&mut self.sink, &Finalize { r#type: "finalize", trailing_silence_ms }).await
+        self.send_json(&Finalize { r#type: "finalize", trailing_silence_ms }).await
     }
 
     pub async fn keepalive(&mut self) -> Result<()> {
-        send_static(&mut self.sink, r#"{"type":"keepalive"}"#).await
+        self.send_static(r#"{"type":"keepalive"}"#).await
     }
 
     /// Tell Soniox what the agent is saying, so those words are recognised
@@ -345,7 +442,7 @@ impl AudioSink {
                 "set enable_agent_text_input on the session config to send agent text".into(),
             ));
         }
-        send_json(&mut self.sink, &AgentText { r#type: "agent_text", text, end_of_segment }).await
+        self.send_json(&AgentText { r#type: "agent_text", text, end_of_segment }).await
     }
 
     /// Signal end of audio with an empty text frame. The server finalizes what
@@ -355,14 +452,41 @@ impl AudioSink {
     /// indistinguishable from zero bytes of audio, so the server keeps the
     /// stream open waiting for more, never emits `finished`, and the caller
     /// blocks until its own timeout expires.
+    ///
+    /// With reconnect on, a second `finish` sends nothing: the server counts
+    /// every message, and the end of audio twice would be resent as well.
     pub async fn finish(&mut self) -> Result<()> {
-        send_static(&mut self.sink, "").await
+        self.send_static("").await
+    }
+
+    async fn send(&mut self, message: Message) -> Result<()> {
+        match &mut self.out {
+            Out::Direct(sink) => sink.send(message).await?,
+            Out::Driven(commands) => commands.send(message).await.map_err(|_| Error::Closed)?,
+        }
+        Ok(())
+    }
+
+    /// Serialize `frame` and send it as one text frame.
+    async fn send_json<T: Serialize>(&mut self, frame: &T) -> Result<()> {
+        let text = serde_json::to_string(frame)?;
+        self.send(Message::Text(text.into())).await
+    }
+
+    /// Send a fixed control frame without allocating.
+    async fn send_static(&mut self, frame: &'static str) -> Result<()> {
+        self.send(Message::Text(Utf8Bytes::from_static(frame))).await
     }
 }
 
 /// The inbound half. Server error frames surface as `Err(Error::Api(..))`.
 pub struct EventStream {
-    stream: WsStream,
+    inbound: Inbound,
+}
+
+enum Inbound {
+    Direct(WsStream),
+    Driven(mpsc::UnboundedReceiver<Result<Event>>),
 }
 
 impl EventStream {
@@ -376,8 +500,13 @@ impl Stream for EventStream {
     type Item = Result<Event>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        let frame = ready!(poll_text(&mut self.stream, cx));
-        Poll::Ready(frame.map(|text| parse_event(text?.as_str())))
+        match &mut self.inbound {
+            Inbound::Direct(stream) => {
+                let frame = ready!(poll_text(stream, cx));
+                Poll::Ready(frame.map(|text| parse_event(text?.as_str())))
+            }
+            Inbound::Driven(events) => events.poll_recv(cx),
+        }
     }
 }
 
@@ -457,6 +586,33 @@ mod tests {
         let v = serde_json::to_value(&cleared).unwrap();
         assert!(v.get("context").is_none(), "an empty context is not sent");
         assert!(v.get("translation").is_none());
+    }
+
+    #[test]
+    fn reconnect_and_the_idle_timeout_are_sent_when_set() {
+        let cfg =
+            SttConfig::new("stt-rt-v6").with_reconnect(true).with_idle_timeout_ms(Some(8_000));
+        let v = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(v["enable_reconnect"], true);
+        assert_eq!(v["idle_timeout_ms"], 8_000);
+        assert!(cfg.validate().is_ok());
+
+        let off = SttConfig::new("stt-rt-v6");
+        let v = serde_json::to_value(&off).unwrap();
+        assert!(v.get("enable_reconnect").is_none() && v.get("idle_timeout_ms").is_none());
+    }
+
+    /// The pings are paced by the idle timeout, so a value the server would
+    /// refuse is refused before connecting.
+    #[test]
+    fn an_idle_timeout_out_of_range_is_rejected_before_connecting() {
+        for ms in [2_999, 20_001] {
+            let cfg = SttConfig::new("stt-rt-v6").with_idle_timeout_ms(Some(ms));
+            assert!(matches!(cfg.validate(), Err(Error::InvalidInput(_))), "{ms}");
+        }
+        for ms in [3_000, 20_000] {
+            assert!(SttConfig::new("stt-rt-v6").with_idle_timeout_ms(Some(ms)).validate().is_ok());
+        }
     }
 
     #[test]

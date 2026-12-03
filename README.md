@@ -54,6 +54,22 @@ Non-final tokens are provisional: every event resends the current non-final tail
 
 The server closes a session that receives nothing for about 20 seconds. While no audio flows, call `audio.keepalive()` every few seconds from the task that owns the sink.
 
+### Reconnect
+
+`with_reconnect(true)` lets a session continue on a new connection when its connection drops, with nothing lost or repeated. The session pings the server to notice a drop within seconds, keeps the messages the server has not confirmed, and sends them again on the new connection. Responses the new connection repeats are dropped.
+
+```rust
+let config = SttConfig::pcm_s16le("stt-rt-v6", 16_000, 1)
+    .with_reconnect(true)
+    .with_idle_timeout_ms(Some(10_000));
+```
+
+- A repaired drop arrives as an event with `reconnected` set and no tokens.
+- Sends do not fail during a drop. What you send meanwhile goes out once the stream continues.
+- If the stream cannot be continued, the events end with `Error::StreamLost` or the server's refusal. A fresh session can still be started.
+- `idle_timeout_ms` (3000 to 20000, default 20000) is also how long a dropped stream waits to be continued.
+- With reconnect on, only a normal close ends the stream on the server. Dropping both halves of the session sends that close. If the process dies, the stream stays open, and billed, until the idle timeout.
+
 ## Realtime text-to-speech
 
 ```rust
@@ -116,7 +132,8 @@ The API key is held as a `secrecy::SecretString` and only ever sent in an `Autho
 - No pause and resume. They exist upstream to run a keepalive timer for you; here the task that owns the sink sends `keepalive()` from its own `select!` loop.
 - No `delete_all` / `destroy_all`. Mass deletion is `list_all()` plus `delete()`, written out where it is used.
 - No one-call `transcribe_and_wait`. The four steps are separate so each can be retried and timed on its own.
-- Client-side range checks are limited to what the server reports badly (a raw audio format without a sample rate, text over the size limit). Model-dependent ranges are left to the server, which names the offending field.
+- Client-side range checks are limited to what the server reports badly (a raw audio format without a sample rate, text over the size limit) and to `idle_timeout_ms`, which paces the reconnect pings. Model-dependent ranges are left to the server, which names the offending field.
+- Reconnect has no separate `resuming` or `resumed` events. A repaired drop is one event with `reconnected` set.
 
 ## Development
 
