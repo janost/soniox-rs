@@ -65,7 +65,7 @@ let config = SttConfig::pcm_s16le("stt-rt-v6", 16_000, 1)
 ```
 
 - A repaired drop arrives as an event with `reconnected` set and no tokens.
-- Sends do not fail during a drop. What you send meanwhile goes out once the stream continues.
+- Sends do not fail during a drop. What you send meanwhile goes out once the stream continues. Once the stream is over, a send fails with the same error the events end with, or `Error::Closed` after a normal end.
 - If the stream cannot be continued, the events end with `Error::StreamLost` or the server's refusal. A fresh session can still be started.
 - `idle_timeout_ms` (3000 to 20000, default 20000) is also how long a dropped stream waits to be continued.
 - With reconnect on, only a normal close ends the stream on the server. Dropping both halves of the session sends that close. If the process dies, the stream stays open, and billed, until the idle timeout.

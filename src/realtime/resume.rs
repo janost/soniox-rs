@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -65,12 +66,37 @@ pub(crate) struct Resume {
     pub connect_budget: Duration,
 }
 
+/// Why a stream ended in an error, for the sink to report. The events carry
+/// the error itself, but a send that fails after the end would otherwise say
+/// only `Closed` and hide the cause from a caller that writes before it reads.
+#[derive(Clone, Default)]
+pub(crate) struct Cause(Arc<OnceLock<Error>>);
+
+impl Cause {
+    /// The cause, or `Closed` for a stream that ended without one.
+    pub(crate) fn error(&self) -> Error {
+        self.0.get().map_or(Error::Closed, duplicate)
+    }
+}
+
+/// The same error again, for a second reader. `Error` is not `Clone`; the
+/// ones a stream ends with are, or share their source already.
+fn duplicate(error: &Error) -> Error {
+    match error {
+        Error::Api(api) => Error::Api(api.clone()),
+        Error::WebSocket(source) => Error::WebSocket(Arc::clone(source)),
+        Error::StreamLost(why) => Error::StreamLost(why.clone()),
+        Error::Closed => Error::Closed,
+        other => Error::StreamLost(other.to_string()),
+    }
+}
+
 /// Start the task that owns `conn`. The config frame has gone out already.
 pub(crate) fn spawn(
     conn: Connection,
     idle_timeout_ms: Option<u32>,
     resume: Resume,
-) -> (mpsc::Sender<Message>, mpsc::UnboundedReceiver<Result<Event>>) {
+) -> (mpsc::Sender<Message>, mpsc::UnboundedReceiver<Result<Event>>, Cause) {
     let (commands_tx, commands) = mpsc::channel(COMMAND_QUEUE);
     let (events, events_rx) = mpsc::unbounded_channel();
     let idle_timeout =
@@ -85,9 +111,11 @@ pub(crate) fn spawn(
         commands,
         commands_open: true,
         events,
+        cause: Cause::default(),
     };
+    let cause = driver.cause.clone();
     tokio::spawn(driver.run(conn.ws));
-    (commands_tx, events_rx)
+    (commands_tx, events_rx, cause)
 }
 
 /// What a stream remembers to continue on a new connection: the token, the
@@ -266,6 +294,7 @@ struct Driver {
     /// False once the sink is dropped.
     commands_open: bool,
     events: mpsc::UnboundedSender<Result<Event>>,
+    cause: Cause,
 }
 
 impl Driver {
@@ -343,7 +372,7 @@ impl Driver {
             if self.over.is_none() {
                 self.over = Some(Ending::Ended);
                 if let Some(error) = error {
-                    self.forward(Err(error));
+                    self.end_with(error);
                 }
             }
             return None;
@@ -383,7 +412,7 @@ impl Driver {
                 Ok(continued) => continued,
                 Err(DialError::Replaced(error)) => {
                     self.over = Some(Ending::Taken);
-                    self.forward(Err(error));
+                    self.end_with(error);
                     return None;
                 }
                 Err(DialError::Failed(error)) => return self.fail(error),
@@ -461,14 +490,14 @@ impl Driver {
         match frame.into_event() {
             Err(error) if is_replaced(&error) => {
                 self.over = Some(Ending::Taken);
-                self.forward(Err(error));
+                self.end_with(error);
                 Flow::End { close: false }
             }
             // Before the seq check: an error frame ends the stream whatever
             // it is numbered.
             Err(error) => {
                 self.over = Some(Ending::Ended);
-                self.forward(Err(error));
+                self.end_with(error);
                 Flow::End { close: true }
             }
             Ok(event) => {
@@ -524,8 +553,14 @@ impl Driver {
 
     fn fail<T>(&mut self, error: Error) -> Option<T> {
         self.over = Some(Ending::Ended);
-        self.forward(Err(error));
+        self.end_with(error);
         None
+    }
+
+    /// Pass on the error the stream ends with, and keep it for the sink.
+    fn end_with(&self, error: Error) {
+        let _ = self.cause.0.set(duplicate(&error));
+        self.forward(Err(error));
     }
 
     /// Pass something on. Nobody may be reading, which is fine.

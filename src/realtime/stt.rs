@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
-use super::resume::{self, Resume};
+use super::resume::{self, Cause, Resume};
 use super::{Connection, WsSink, WsStream, poll_text};
 use crate::error::{ApiError, Error, FrameError, Result};
 use crate::types::{AudioFormat, Context, Marker, Token, TranslationConfig, is_false};
@@ -339,7 +339,7 @@ pub struct SttSession {
 /// the task that owns the socket and replaces it when it drops.
 enum Link {
     Direct(Box<Connection>),
-    Driven(mpsc::Sender<Message>, mpsc::UnboundedReceiver<Result<Event>>),
+    Driven(mpsc::Sender<Message>, mpsc::UnboundedReceiver<Result<Event>>, Cause),
 }
 
 impl SttSession {
@@ -348,8 +348,8 @@ impl SttSession {
     pub(crate) fn new(conn: Connection, config: &SttConfig, resume: Option<Resume>) -> Self {
         let link = match resume {
             Some(resume) => {
-                let (commands, events) = resume::spawn(conn, config.idle_timeout_ms, resume);
-                Link::Driven(commands, events)
+                let (commands, events, cause) = resume::spawn(conn, config.idle_timeout_ms, resume);
+                Link::Driven(commands, events, cause)
             }
             None => Link::Direct(Box::new(conn)),
         };
@@ -362,7 +362,9 @@ impl SttSession {
                 let (sink, stream) = conn.into_split();
                 (Out::Direct(sink), Inbound::Direct(stream))
             }
-            Link::Driven(commands, events) => (Out::Driven(commands), Inbound::Driven(events)),
+            Link::Driven(commands, events, cause) => {
+                (Out::Driven(commands, cause), Inbound::Driven(events))
+            }
         };
         (AudioSink { out, agent_text: self.agent_text }, EventStream { inbound })
     }
@@ -384,7 +386,8 @@ struct AgentText<'a> {
 ///
 /// With reconnect on, dropping the sink ends the audio as
 /// [`finish`](Self::finish) does, and a send fails only once the stream is
-/// over, with [`Error::Closed`]; the events say why.
+/// over: with the error the events end with, or [`Error::Closed`] after a
+/// normal end.
 pub struct AudioSink {
     out: Out,
     agent_text: bool,
@@ -392,7 +395,7 @@ pub struct AudioSink {
 
 enum Out {
     Direct(WsSink),
-    Driven(mpsc::Sender<Message>),
+    Driven(mpsc::Sender<Message>, Cause),
 }
 
 impl AudioSink {
@@ -462,7 +465,9 @@ impl AudioSink {
     async fn send(&mut self, message: Message) -> Result<()> {
         match &mut self.out {
             Out::Direct(sink) => sink.send(message).await?,
-            Out::Driven(commands) => commands.send(message).await.map_err(|_| Error::Closed)?,
+            Out::Driven(commands, cause) => {
+                commands.send(message).await.map_err(|_| cause.error())?;
+            }
         }
         Ok(())
     }

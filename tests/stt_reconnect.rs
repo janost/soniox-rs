@@ -182,7 +182,9 @@ async fn a_refused_takeover_surfaces_the_server_s_error() {
     let error = next(&mut events).await.unwrap().expect_err("the takeover is refused");
     assert_eq!(error.api().unwrap().message, "Cannot continue");
     assert!(next(&mut events).await.is_none());
-    assert!(matches!(sink.send_audio(vec![1]).await, Err(Error::Closed)), "the stream is over");
+    // A caller that writes before it reads still learns why.
+    let error = sink.send_audio(vec![1]).await.expect_err("the stream is over");
+    assert_eq!(error.api().unwrap().message, "Cannot continue");
     drop(serving.await.unwrap());
 }
 
