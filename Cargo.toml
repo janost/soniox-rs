@@ -1,6 +1,6 @@
 [package]
 name = "soniox"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Rust client for the Soniox speech-to-text and text-to-speech APIs"
@@ -35,9 +35,9 @@ secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1.53", features = ["net", "rt", "sync", "time"] }
+tokio = { version = "1.54", features = ["net", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 
 [dev-dependencies]
-tokio = { version = "1.53", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
