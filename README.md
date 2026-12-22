@@ -140,6 +140,7 @@ loop {
 - Report the playback position about every 250 ms, and once with `done` when an output has played out or was stopped. Without it Omnio assumes that the user heard nothing.
 - Read messages without pause. The server ends an interaction whose client leaves 150 of them waiting, so run slow tools in a task of their own.
 - `sink.stop()` ends the interaction. A dropped connection ends it too, and `client.resume_interaction` continues the conversation in a new one.
+- Soniox offers Omnio in the US region only at the time of writing. A key of another region gets `ApiErrorKind::RegionUnavailable`.
 - Soniox bills the connected time, and keeps the transcript for 30 days unless you call `client.interactions().delete(&id)`.
 
 A backend can create an interaction for another client with `client.interactions().create(..)`. The client joins with `InteractionSession::join`, which needs only the URL and the single-use key.

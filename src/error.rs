@@ -54,6 +54,9 @@ pub enum ApiErrorKind {
     /// `403` with type `permission_denied`: the key is valid but lacks the
     /// permission for this call.
     PermissionDenied,
+    /// `403` with type `interactions_not_available_in_region`: Omnio is not
+    /// offered in the region the key belongs to.
+    RegionUnavailable,
     /// `402`: the balance or budget is exhausted.
     PaymentRequired,
     /// `404`.
@@ -97,10 +100,11 @@ impl ApiError {
             400 => ApiErrorKind::InvalidRequest,
             401 => ApiErrorKind::Authentication,
             402 => ApiErrorKind::PaymentRequired,
-            403 if self.error_type.as_deref() == Some("permission_denied") => {
-                ApiErrorKind::PermissionDenied
-            }
-            403 => ApiErrorKind::Authentication,
+            403 => match self.error_type.as_deref() {
+                Some("permission_denied") => ApiErrorKind::PermissionDenied,
+                Some("interactions_not_available_in_region") => ApiErrorKind::RegionUnavailable,
+                _ => ApiErrorKind::Authentication,
+            },
             404 => ApiErrorKind::NotFound,
             408 => ApiErrorKind::Timeout,
             409 => ApiErrorKind::Conflict,
@@ -421,6 +425,9 @@ mod tests {
     fn a_403_is_a_permission_failure_only_when_typed_as_one() {
         let denied = ApiError::new(403, "no").with_error_type("permission_denied");
         assert_eq!(denied.kind(), ApiErrorKind::PermissionDenied);
+        let elsewhere =
+            ApiError::new(403, "no").with_error_type("interactions_not_available_in_region");
+        assert_eq!(elsewhere.kind(), ApiErrorKind::RegionUnavailable);
         let expired = ApiError::new(403, "no").with_error_type("temp_api_key_session_expired");
         assert_eq!(expired.kind(), ApiErrorKind::Authentication);
     }
