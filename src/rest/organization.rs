@@ -88,6 +88,7 @@ pub struct RegionLimits {
     pub transcribe_concurrent: u32,
     pub tts_rpm: String,
     pub tts_concurrent: u32,
+    pub interaction_rpm: String,
     pub transcribe_async_rpm: String,
     pub transcribe_async_concurrent: u32,
     pub transcribe_async_total_num_files: u64,

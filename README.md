@@ -81,13 +81,15 @@ let mut session = client.connect_tts(&config).await?;
 session.send_text("Hello there.", true).await?;
 
 while let Some(chunk) = session.next_audio().await {
-    let chunk = chunk?;
+    let chunk = chunk?; // a connection lost before `terminated` is an error
     speaker.write(&chunk.audio);
     if chunk.terminated {
         break;
     }
 }
 ```
+
+The server ends a stream with a `408` after a few seconds without text, and a keepalive does not prevent that. When the next text is not at hand, `finish()` the stream and open another one for the rest.
 
 `client.connect_tts_multi()` opens a connection that carries several streams; `open_stream` returns a handle per stream and events are routed by stream id.
 

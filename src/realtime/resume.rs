@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, sleep, timeout};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::{self, Message, Utf8Bytes};
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use url::Url;
 
 use super::stt::{Event, Frame};
@@ -86,6 +86,7 @@ fn duplicate(error: &Error) -> Error {
         Error::Api(api) => Error::Api(api.clone()),
         Error::WebSocket(source) => Error::WebSocket(Arc::clone(source)),
         Error::StreamLost(why) => Error::StreamLost(why.clone()),
+        Error::Refused { url, error } => Error::Refused { url: url.clone(), error: error.clone() },
         Error::Closed => Error::Closed,
         other => Error::StreamLost(other.to_string()),
     }
@@ -131,10 +132,12 @@ struct Log {
     url: Option<Url>,
     /// The `seq` of the last response passed on.
     last_seq: u64,
-    /// When the server last proved it had our messages. The window runs from
-    /// the last message it received, which on a silent drop is before the
-    /// drop was noticed, so this is where it is counted from.
-    acked_at: Instant,
+    /// When the server was last heard from. The window runs from the last
+    /// message it received, which on a silent drop is before the drop was
+    /// noticed, so this is where it is counted from. Any frame moves it, not
+    /// just a pong: pongs queue behind unread audio, and results can keep
+    /// coming long after the last one.
+    heard_at: Instant,
     /// Whether anything has arrived on this stream. A ping sent with the
     /// config is answered only once the stream starts, so until then a
     /// missing pong says nothing about the connection.
@@ -154,7 +157,7 @@ impl Log {
             token: None,
             url: None,
             last_seq: 0,
-            acked_at: now,
+            heard_at: now,
             started: false,
             silent_resumes: 0,
             count: 0,
@@ -181,7 +184,7 @@ impl Log {
     /// Drop the messages the server had when it answered this ping.
     fn pong(&mut self, id: Option<u64>, now: Instant) {
         let Some((confirmed, _)) = id.and_then(|id| self.pings.remove(&id)) else { return };
-        self.acked_at = now;
+        self.heard_at = now;
         while self.unconfirmed.front().is_some_and(|(n, _)| *n <= confirmed) {
             self.unconfirmed.pop_front();
         }
@@ -195,7 +198,7 @@ impl Log {
     /// Forget the pings sent so far, so the wait for a pong starts now.
     fn clear_pings(&mut self, now: Instant) {
         self.pings.clear();
-        self.acked_at = now;
+        self.heard_at = now;
     }
 
     /// Take the new connection's word for what it has, and say what to send
@@ -318,23 +321,19 @@ impl Driver {
         loop {
             if self.both_halves_gone() {
                 self.over = Some(Ending::Ended);
-                close(sink).await;
+                close(sink, stream);
                 return Live::Over;
             }
             tokio::select! {
-                command = self.commands.recv(), if self.commands_open => {
-                    if let Some(message) = self.take(command) {
-                        self.log.record(message.clone());
-                        if let Err(e) = self.write(&mut sink, message).await {
-                            return self.after_failed_write(sink, stream, e).await;
-                        }
-                    }
-                }
+                // In order: a pong that has arrived is read before the tick
+                // that would call it overdue, however late this task runs, and
+                // a flood of audio cannot hold the pings back.
+                biased;
                 frame = stream.next() => match frame {
                     Some(Ok(Message::Text(text))) => match self.received(&text) {
                         Flow::Continue => {}
                         Flow::End { close: true } => {
-                            close(sink).await;
+                            close(sink, stream);
                             return Live::Over;
                         }
                         Flow::End { close: false } => return Live::Over,
@@ -355,6 +354,14 @@ impl Driver {
                     let ping = Message::Text(self.log.ping(now).into());
                     if let Err(e) = self.write(&mut sink, ping).await {
                         return self.after_failed_write(sink, stream, e).await;
+                    }
+                }
+                command = self.commands.recv(), if self.commands_open => {
+                    if let Some(message) = self.take(command) {
+                        self.log.record(message.clone());
+                        if let Err(e) = self.write(&mut sink, message).await {
+                            return self.after_failed_write(sink, stream, e).await;
+                        }
                     }
                 }
                 () = self.events.closed(), if !self.commands_open => {}
@@ -378,7 +385,7 @@ impl Driver {
                 Ok(Some(Ok(Message::Text(text)))) => match self.received(&text) {
                     Flow::Continue => {}
                     Flow::End { close: true } => {
-                        close(sink).await;
+                        close(sink, stream);
                         return Live::Over;
                     }
                     Flow::End { close: false } => return Live::Over,
@@ -408,6 +415,9 @@ impl Driver {
         };
         loop {
             if self.log.silent_resumes >= MAX_SILENT_RESUMES {
+                // The server took it over each time and still holds it. End
+                // it first, so that a fresh session does not run beside it.
+                self.end_stranded().await;
                 return self.fail(Error::StreamLost(format!(
                     "it was continued {MAX_SILENT_RESUMES} times with no response from the server"
                 )));
@@ -419,7 +429,7 @@ impl Driver {
                 api_key: self.resume.api_key.clone(),
                 connect_budget: self.resume.connect_budget,
             };
-            let deadline = self.log.acked_at + self.idle_timeout;
+            let deadline = self.log.heard_at + self.idle_timeout;
             let dial = dial(target, deadline);
             tokio::pin!(dial);
             let outcome = loop {
@@ -466,8 +476,11 @@ impl Driver {
     /// End a stream that has no connection left to end it on. A stream
     /// nobody ends waits out its idle timeout, billed and holding a
     /// concurrency slot, so it is taken over once more, briefly, to be closed.
-    /// Best effort: it times out on its own if this does not get through.
+    /// The close goes out even when the answer is late: the server has the
+    /// token by then. Best effort: the stream times out on its own if this
+    /// does not get through.
     async fn end_stranded(&mut self) {
+        self.over = Some(Ending::Ended);
         let (Some(url), Some(token)) = (self.log.url.clone(), self.log.token.clone()) else {
             return;
         };
@@ -478,11 +491,19 @@ impl Driver {
             api_key: self.resume.api_key.clone(),
             connect_budget: CLOSE_TIMEOUT,
         };
-        let deadline = Instant::now() + CLOSE_TIMEOUT;
-        if let Attempt::Continued(ws, _) = attempt(&target, deadline).await {
-            close((*ws).split().0).await;
-        }
-        self.over = Some(Ending::Ended);
+        let key = target.api_key.expose_secret();
+        let Ok(request) = target.request() else { return };
+        let Ok(conn) = Connection::connect(&target.url, key, target.connect_budget).await else {
+            return;
+        };
+        let (mut sink, mut stream) = conn.into_split();
+        let _ = timeout(CLOSE_TIMEOUT, async {
+            if sink.send(request).await.is_ok() {
+                let _ = stream.next().await;
+            }
+        })
+        .await;
+        close(sink, stream);
     }
 
     /// Interpret one text frame and pass on what is the caller's.
@@ -497,6 +518,7 @@ impl Driver {
         self.log.started = true;
         self.log.silent_resumes = 0;
         let now = Instant::now();
+        self.log.heard_at = now;
         match frame.kind.as_deref() {
             Some("reconnect") => {
                 self.log.token = frame.reconnect_token;
@@ -531,10 +553,11 @@ impl Driver {
             }
             Ok(event) => {
                 if let Some(seq) = seq {
-                    if seq <= self.log.last_seq {
+                    // The end is the end whatever it is numbered.
+                    if seq <= self.log.last_seq && !finished {
                         return Flow::Continue; // Sent again after a takeover.
                     }
-                    self.log.last_seq = seq;
+                    self.log.last_seq = self.log.last_seq.max(seq);
                 }
                 self.forward(Ok(event));
                 if finished {
@@ -600,9 +623,18 @@ impl Driver {
 
 /// The 1000 close, which is what tells the server the stream is over.
 /// Without it the stream waits out its idle timeout.
-async fn close(mut sink: WsSink) {
+///
+/// Reads until the server hangs up, because a socket dropped with results
+/// unread is reset, and a reset throws away what has not gone out yet, the
+/// close behind a backlog of audio included. In a task of its own, so that the
+/// end of the events does not wait for it.
+fn close(mut sink: WsSink, mut stream: WsStream) {
     let frame = CloseFrame { code: CloseCode::Normal, reason: Utf8Bytes::from_static("") };
-    let _ = timeout(CLOSE_TIMEOUT, sink.send(Message::Close(Some(frame)))).await;
+    tokio::spawn(timeout(CLOSE_TIMEOUT, async move {
+        if sink.send(Message::Close(Some(frame))).await.is_ok() {
+            while let Some(Ok(_)) = stream.next().await {}
+        }
+    }));
 }
 
 fn is_end_of_audio(message: &Message) -> bool {
@@ -699,15 +731,9 @@ async fn attempt(target: &Target, ends: Instant) -> Attempt {
 }
 
 /// Whether a failed connect was the server saying no, rather than the way in
-/// being down.
+/// being down or, with a 429, full for the moment.
 fn refused(error: &Error) -> bool {
-    match error {
-        Error::Connect { source, .. } => match source.as_ref() {
-            tungstenite::Error::Http(response) => response.status().as_u16() < 500,
-            _ => false,
-        },
-        _ => false,
-    }
+    matches!(error, Error::Refused { error, .. } if error.code < 500 && error.code != 429)
 }
 
 /// A number in `[0, 1)` that differs per call and per process.
@@ -739,12 +765,12 @@ mod tests {
         log.record(audio(3));
 
         log.pong(Some(1), t0 + Duration::from_millis(50));
-        assert_eq!(log.acked_at, t0 + Duration::from_millis(50));
+        assert_eq!(log.heard_at, t0 + Duration::from_millis(50));
         let rest: Vec<_> = log.unconfirmed.iter().map(|(_, m)| m.clone()).collect();
         assert_eq!(bytes(&rest), [3], "only what followed the ping is kept");
 
         log.pong(Some(7), t0 + Duration::from_secs(1));
-        assert_eq!(log.acked_at, t0 + Duration::from_millis(50), "an unknown pong proves nothing");
+        assert_eq!(log.heard_at, t0 + Duration::from_millis(50), "an unknown pong proves nothing");
     }
 
     #[test]

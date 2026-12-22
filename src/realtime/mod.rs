@@ -17,11 +17,11 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Request;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
-use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
+use tokio_tungstenite::tungstenite::{self, Message, Utf8Bytes};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use url::Url;
 
-use crate::error::{Error, Result};
+use crate::error::{ApiError, Error, Result};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(crate) type WsSink = SplitSink<Ws, Message>;
@@ -82,8 +82,16 @@ impl Connection {
         let Ok(result) = tokio::time::timeout(budget, handshake).await else {
             return Err(Error::ConnectTimeout { url: url.to_string() });
         };
-        let (ws, _response) = result
-            .map_err(|source| Error::Connect { url: url.to_string(), source: Box::new(source) })?;
+        let (ws, _response) = result.map_err(|source| match source {
+            tungstenite::Error::Http(response) => Error::Refused {
+                url: url.to_string(),
+                error: Box::new(ApiError::from_response(
+                    response.status(),
+                    response.body().as_deref().unwrap_or_default(),
+                )),
+            },
+            source => Error::Connect { url: url.to_string(), source: Box::new(source) },
+        })?;
         Ok(Self { ws })
     }
 

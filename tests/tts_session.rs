@@ -159,6 +159,31 @@ async fn an_error_frame_becomes_an_api_error() {
     let _ = server.await.unwrap();
 }
 
+/// Speech cut off by a dead connection must not pass for the whole of it,
+/// while a close after the last chunk is how every stream ends.
+#[tokio::test]
+async fn a_close_is_an_error_only_before_the_stream_has_terminated() {
+    for (last_frame, complete) in [
+        (r#"{"stream_id":"stream-1","audio":"AAEC"}"#, false),
+        (r#"{"stream_id":"stream-1","terminated":true}"#, true),
+    ] {
+        let (url, server) = spawn_mock(move |mut ws| async move {
+            recv_text(&mut ws).await;
+            send_json(&mut ws, last_frame).await;
+            vec![]
+        })
+        .await;
+        let mut session = client_for(&url).connect_tts(&config()).await.unwrap();
+        session.next_audio().await.unwrap().unwrap();
+        if !complete {
+            let error = session.next_audio().await.unwrap().unwrap_err();
+            assert!(error.is_retryable(), "{error:?}");
+        }
+        assert!(session.next_audio().await.is_none());
+        let _ = server.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn text_over_the_limit_is_rejected_before_it_reaches_the_wire() {
     let (url, server) = spawn_mock(|mut ws| async move {

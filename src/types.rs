@@ -1,6 +1,7 @@
 //! Types shared by the realtime and asynchronous speech-to-text APIs.
 
-use serde::{Deserialize, Serialize};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize, Serializer};
 
 /// Declare an enum together with its wire names. `rename_all` cannot spell
 /// names like `pcm_s16le`, and a per-variant rename hides the mapping from
@@ -113,6 +114,14 @@ id_type!(
 
 pub(crate) fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// Serialize a secret into a request body, the one place it belongs.
+pub(crate) fn exposed<S: Serializer>(
+    secret: &SecretString,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(secret.expose_secret())
 }
 
 wire_enum! {

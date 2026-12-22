@@ -13,7 +13,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::error::{Error, Result};
-use crate::types::{AudioFormat, Context, ToolCallId, is_false, wire_enum};
+use crate::types::{AudioFormat, Context, ToolCallId, exposed, is_false, wire_enum};
 
 /// The Omnio model at the time of writing. [`crate::rest::Models::list_interaction`]
 /// lists what a key can use.
@@ -174,10 +174,6 @@ impl RemoteEndpoint {
         self.send_session_headers = on;
         self
     }
-}
-
-fn exposed<S: Serializer>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(secret.expose_secret())
 }
 
 fn exposed_values<S: Serializer>(

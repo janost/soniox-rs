@@ -112,7 +112,10 @@ impl ApiError {
 
     /// Whether the same request can succeed if sent again unchanged.
     pub fn is_retryable(&self) -> bool {
+        // A cloned voice that failed to process stays failed, although the
+        // server reports it as a 503.
         matches!(self.kind(), ApiErrorKind::Timeout | ApiErrorKind::Server)
+            && self.error_type.as_deref() != Some("voice_failed")
     }
 
     /// Build the error for a non-2xx REST response.
@@ -138,7 +141,7 @@ impl ApiError {
             error_type: wire.error_type,
             message,
             request_id: wire.request_id,
-            validation_errors: wire.validation_errors,
+            validation_errors: wire.validation_errors.unwrap_or_default(),
             more_info: wire.more_info,
         }
     }
@@ -152,7 +155,7 @@ impl ApiError {
             error_type: wire.error_type,
             message: wire.error_message.unwrap_or_else(|| "unknown error".to_owned()),
             request_id: wire.request_id,
-            validation_errors: wire.validation_errors,
+            validation_errors: wire.validation_errors.unwrap_or_default(),
             more_info: wire.more_info,
         })
     }
@@ -174,7 +177,7 @@ impl ApiError {
             message: fields.error_message.unwrap_or_else(|| "unknown error".to_owned()),
             request_id: fields.request_id,
             validation_errors: Vec::new(),
-            more_info: None,
+            more_info: fields.more_info,
         })
     }
 }
@@ -195,7 +198,7 @@ impl std::fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 /// The error fields of a websocket frame. Session event types embed these
-/// four fields directly, so one deserialization pass yields either the event
+/// fields directly, so one deserialization pass yields either the event
 /// or the error.
 #[derive(Debug, Default)]
 pub(crate) struct FrameError {
@@ -203,6 +206,7 @@ pub(crate) struct FrameError {
     pub error_type: Option<String>,
     pub error_message: Option<String>,
     pub request_id: Option<String>,
+    pub more_info: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -212,8 +216,8 @@ struct WireError {
     message: Option<String>,
     error_message: Option<String>,
     request_id: Option<String>,
-    #[serde(default)]
-    validation_errors: Vec<ValidationError>,
+    /// Optional so that a `null` does not cost the fields around it.
+    validation_errors: Option<Vec<ValidationError>>,
     more_info: Option<String>,
 }
 
@@ -227,6 +231,17 @@ pub enum Error {
         url: String,
         #[source]
         source: Box<tungstenite::Error>,
+    },
+
+    /// The server, or something in front of it, answered the websocket
+    /// handshake with an HTTP error: a wrong path, or a proxy that wants
+    /// something else. A bad key arrives as [`Error::Api`] instead, because
+    /// Soniox completes the handshake and then says so.
+    #[error("{url} refused the connection: {error}")]
+    Refused {
+        url: String,
+        #[source]
+        error: Box<ApiError>,
     },
 
     /// The handshake did not complete inside the client's connect budget.
@@ -287,7 +302,7 @@ impl Error {
     /// The server-reported error, if that is what this is.
     pub fn api(&self) -> Option<&ApiError> {
         match self {
-            Error::Api(e) => Some(e),
+            Error::Api(e) | Error::Refused { error: e, .. } => Some(e),
             Error::Shared(inner) => inner.api(),
             _ => None,
         }
@@ -305,10 +320,11 @@ impl Error {
             Error::Connect { .. }
             | Error::ConnectTimeout { .. }
             | Error::WebSocket(_)
-            | Error::Http(_)
             | Error::Closed
             | Error::StreamLost(_) => true,
-            Error::Api(e) => e.is_retryable(),
+            // A request that could not even be built fails the same way again.
+            Error::Http(e) => !e.is_builder(),
+            Error::Api(e) | Error::Refused { error: e, .. } => e.is_retryable(),
             Error::Shared(inner) => inner.is_retryable(),
             _ => false,
         }
@@ -424,6 +440,22 @@ mod tests {
     fn using_a_closed_socket_is_reported_as_closed() {
         assert!(matches!(Error::from(tungstenite::Error::ConnectionClosed), Error::Closed));
         assert!(matches!(Error::from(tungstenite::Error::AlreadyClosed), Error::Closed));
+    }
+
+    #[test]
+    fn a_null_field_does_not_cost_the_rest_of_the_error() {
+        let body = br#"{"status_code":403,"error_type":"permission_denied","message":"No.",
+            "validation_errors":null,"request_id":"req-1"}"#;
+        let e = ApiError::from_response(reqwest::StatusCode::FORBIDDEN, body);
+        assert_eq!(e.kind(), ApiErrorKind::PermissionDenied);
+        assert_eq!((e.message.as_str(), e.request_id.as_deref()), ("No.", Some("req-1")));
+    }
+
+    #[test]
+    fn a_voice_that_failed_for_good_is_not_retryable_despite_its_status() {
+        let error = |kind: &str| Error::from(ApiError::new(503, "x").with_error_type(kind));
+        assert!(!error("voice_failed").is_retryable());
+        assert!(error("voice_not_ready").is_retryable());
     }
 
     #[test]

@@ -90,6 +90,13 @@ impl Endpoints {
     /// Derive every URL from a base domain, e.g. `eu.soniox.com` or the
     /// domain of a private deployment.
     pub fn for_base_domain(domain: &str) -> Result<Self> {
+        // `https://` in front would otherwise parse, with `api.https` as the
+        // host.
+        if domain.contains('/') {
+            return Err(Error::InvalidInput(format!(
+                "bad base domain {domain:?}: give the domain alone, without a scheme or path"
+            )));
+        }
         let parse = |raw: String| {
             Url::parse(&raw)
                 .map_err(|e| Error::InvalidInput(format!("bad base domain {domain:?}: {e}")))
@@ -225,6 +232,15 @@ mod tests {
         let mut endpoints = Endpoints::from(Region::Us);
         endpoints.api = Url::parse("mailto:someone@example.test").unwrap();
         assert!(matches!(endpoints.api_v1(&["files"]), Err(Error::InvalidInput(_))));
+    }
+
+    #[test]
+    fn a_base_domain_is_a_domain_and_not_a_url() {
+        assert!(Endpoints::for_base_domain("speech.internal.test").is_ok());
+        assert!(matches!(
+            Endpoints::for_base_domain("https://eu.soniox.com"),
+            Err(Error::InvalidInput(_))
+        ));
     }
 
     #[test]

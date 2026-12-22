@@ -95,7 +95,10 @@ impl Client {
                 .transpose()
         };
 
+        // Trimmed, because a key read from a file often ends in a newline and
+        // no header can carry one.
         let api_key = get("SONIOX_API_KEY")
+            .map(|key| key.trim().to_owned())
             .ok_or_else(|| Error::InvalidInput("SONIOX_API_KEY is not set".into()))?;
         let mut endpoints = match (get("SONIOX_BASE_DOMAIN"), get("SONIOX_REGION")) {
             (Some(domain), _) => Endpoints::for_base_domain(domain.trim())?,
@@ -378,8 +381,9 @@ mod tests {
     fn the_environment_needs_a_key_and_nothing_else() {
         assert!(matches!(from_vars(&[]), Err(Error::InvalidInput(_))));
         assert!(matches!(from_vars(&[("SONIOX_API_KEY", "  ")]), Err(Error::InvalidInput(_))));
-        let c = from_vars(&[("SONIOX_API_KEY", "sk-x")]).unwrap();
+        let c = from_vars(&[("SONIOX_API_KEY", "sk-x\n")]).unwrap();
         assert_eq!(c.endpoints(), &Endpoints::from(Region::Us));
+        assert_eq!(c.api_key.expose_secret(), "sk-x", "a trailing newline is not part of the key");
     }
 
     #[test]

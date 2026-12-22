@@ -155,7 +155,9 @@ impl SegmentBuffer {
                 continue;
             }
             // `pair[0]` closes a segment and `pair[1]` opens the next.
-            if segment_end.is_none_or(|end| end > final_audio_proc_ms) {
+            // Translated text carries no times, and a segment of it is as
+            // final as its tokens, so it holds nothing back.
+            if segment_end.is_some_and(|end| end > final_audio_proc_ms) {
                 break;
             }
             stable = index + 1;
@@ -333,6 +335,26 @@ mod tests {
                 (" Hi", Some(400), Some(500), Some("2")),
             ]
         );
+    }
+
+    /// Translated tokens carry no times. They used to hold back everything
+    /// behind them until the cap threw it away.
+    #[test]
+    fn a_segment_without_times_does_not_block_the_ones_behind_it() {
+        let translated = Token { start_ms: None, end_ms: None, ..token(" Szia", 0, 0, "1", "hu") };
+        let mut buffer = SegmentBuffer::default();
+        let released = buffer.add(&event(
+            vec![
+                token("Hi", 0, 100, "1", "en"),
+                translated.clone(),
+                token(" there", 100, 200, "1", "en"),
+                translated,
+            ],
+            200,
+        ));
+        let texts: Vec<_> = released.iter().map(|segment| segment.text.as_str()).collect();
+        assert_eq!(texts, ["Hi", " Szia", " there"]);
+        assert_eq!(buffer.len(), 1, "the open segment waits");
     }
 
     #[test]

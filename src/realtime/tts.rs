@@ -72,6 +72,8 @@ pub struct TtsConfig {
     pub reduce_silence: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub return_timestamps: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_reference_id: Option<String>,
 }
 
 impl TtsConfig {
@@ -93,6 +95,7 @@ impl TtsConfig {
             speed: None,
             reduce_silence: false,
             return_timestamps: false,
+            client_reference_id: None,
         }
     }
 
@@ -135,6 +138,13 @@ impl TtsConfig {
     /// Ask for character-to-audio alignment on every chunk.
     pub fn with_timestamps(mut self, on: bool) -> Self {
         self.return_timestamps = on;
+        self
+    }
+
+    /// A tracking id echoed in usage logs, at most 256 characters. Need not
+    /// be unique. Ignored with a temporary key.
+    pub fn with_client_reference_id(mut self, id: impl Into<String>) -> Self {
+        self.client_reference_id = Some(id.into());
         self
     }
 }
@@ -183,6 +193,7 @@ struct Frame<'a> {
     error_type: Option<String>,
     error_message: Option<String>,
     request_id: Option<String>,
+    more_info: Option<String>,
 }
 
 /// Decode one server frame into the stream it belongs to and its chunk. The
@@ -198,6 +209,7 @@ pub(crate) fn parse_frame(raw: &str) -> (Option<String>, Result<TtsChunk>) {
         error_type: frame.error_type,
         error_message: frame.error_message,
         request_id: frame.request_id,
+        more_info: frame.more_info,
     };
     let chunk = match ApiError::from_frame(error) {
         Some(error) => Err(error.into()),
@@ -260,19 +272,22 @@ pub(crate) async fn send_keepalive(sink: &mut WsSink) -> Result<()> {
 /// not split, because the text side is short and bursty rather than a
 /// continuous pump.
 ///
-/// An idle connection is closed by the server; send
-/// [`keepalive`](Self::keepalive) every 20 to 30 seconds while holding one
-/// open with nothing to say.
+/// The stream starts with the connection, and the server ends it with a `408`
+/// after a few seconds without text. [`keepalive`](Self::keepalive) does not
+/// extend that. When the next text is not at hand, [`finish`](Self::finish)
+/// this session and open another for the rest.
 pub struct TtsSession {
     sink: WsSink,
     stream: WsStream,
     stream_id: String,
+    /// The server ended the stream, so a close after it is not a loss.
+    over: bool,
 }
 
 impl TtsSession {
     pub(crate) fn new(conn: Connection, stream_id: String) -> Self {
         let (sink, stream) = conn.into_split();
-        Self { sink, stream, stream_id }
+        Self { sink, stream, stream_id, over: false }
     }
 
     pub fn stream_id(&self) -> &str {
@@ -295,11 +310,15 @@ impl TtsSession {
         send_cancel(&mut self.sink, &self.stream_id).await
     }
 
+    /// Keep the connection open once the stream on it has ended. It has no
+    /// effect on a running stream.
     pub async fn keepalive(&mut self) -> Result<()> {
         send_keepalive(&mut self.sink).await
     }
 
-    /// The next audio chunk, or `None` once the connection closes.
+    /// The next audio chunk, or `None` once the connection closes behind a
+    /// finished stream. A connection that closes before the `terminated`
+    /// chunk is `Err(Error::Closed)`, because the audio is cut short.
     pub async fn next_audio(&mut self) -> Option<Result<TtsChunk>> {
         StreamExt::next(self).await
     }
@@ -309,8 +328,19 @@ impl Stream for TtsSession {
     type Item = Result<TtsChunk>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let frame = ready!(poll_text(&mut self.stream, cx));
-        Poll::Ready(frame.map(|text| parse_frame(text?.as_str()).1))
+        Poll::Ready(match ready!(poll_text(&mut self.stream, cx)) {
+            Some(Ok(text)) => {
+                let chunk = parse_frame(text.as_str()).1;
+                self.over |= match &chunk {
+                    Ok(chunk) => chunk.terminated,
+                    Err(error) => matches!(error, Error::Api(_)),
+                };
+                Some(chunk)
+            }
+            _ if std::mem::replace(&mut self.over, true) => None,
+            None => Some(Err(Error::Closed)),
+            Some(Err(error)) => Some(Err(error)),
+        })
     }
 }
 

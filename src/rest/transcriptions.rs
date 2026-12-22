@@ -9,13 +9,14 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures_util::stream::BoxStream;
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize, Serializer};
 use tokio::time::Instant;
 
 use super::{Count, Page, empty, json, page_query, paginate};
 use crate::Client;
 use crate::error::{Error, Result};
-use crate::types::{Context, FileId, Token, TranscriptionId, TranslationConfig, is_false};
+use crate::types::{Context, FileId, Token, TranscriptionId, TranslationConfig, exposed, is_false};
 use crate::webhooks::WebhookAuth;
 
 /// The current asynchronous model. Realtime sessions use a different one,
@@ -30,6 +31,8 @@ pub enum TranscriptionStatus {
     Queued,
     Processing,
     Completed,
+    /// `error` in the API reference, `failed` on the errors page.
+    #[serde(alias = "failed")]
     Error,
     /// A status this crate does not know. Not terminal, so polling continues.
     #[serde(other)]
@@ -110,7 +113,7 @@ pub enum AudioSource {
 /// A transcription job request.
 ///
 /// Deliberately does not hold the API key, exactly as with `SttConfig`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct CreateTranscription {
     pub model: String,
@@ -132,10 +135,20 @@ pub struct CreateTranscription {
     pub webhook_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub webhook_auth_header_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub webhook_auth_header_value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "exposed_option")]
+    pub webhook_auth_header_value: Option<SecretString>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_reference_id: Option<String>,
+}
+
+fn exposed_option<S: Serializer>(
+    secret: &Option<SecretString>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match secret {
+        Some(secret) => exposed(secret, serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 impl CreateTranscription {
@@ -209,7 +222,7 @@ impl CreateTranscription {
     pub fn with_webhook(mut self, url: impl Into<String>, auth: Option<&WebhookAuth>) -> Self {
         self.webhook_url = Some(url.into());
         self.webhook_auth_header_name = auth.map(|auth| auth.header_name().to_owned());
-        self.webhook_auth_header_value = auth.map(|auth| auth.expose_value().to_owned());
+        self.webhook_auth_header_value = auth.map(|auth| auth.value().clone());
         self
     }
 
@@ -323,7 +336,7 @@ impl<'a> Transcriptions<'a> {
     /// Poll a job until it completes or fails. A job that failed is returned,
     /// not turned into an error: check `status`.
     pub async fn wait(&self, id: &TranscriptionId, options: WaitOptions) -> Result<Transcription> {
-        let deadline = options.timeout.map(|timeout| Instant::now() + timeout);
+        let deadline = options.timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         loop {
             let job = self.get(id).await?;
             if job.status.is_terminal() {
@@ -390,8 +403,9 @@ mod tests {
     fn a_webhook_carries_its_auth_header_only_when_given_one() {
         let base = CreateTranscription::from_file(FileId::from("f-1"), "stt-async-v6");
         let auth = WebhookAuth::new("X-Hook-Secret", "s3cret");
-        let v = serde_json::to_value(base.clone().with_webhook("https://a.test/hook", Some(&auth)))
-            .unwrap();
+        let request = base.clone().with_webhook("https://a.test/hook", Some(&auth));
+        assert!(!format!("{request:?}").contains("s3cret"), "{request:?}");
+        let v = serde_json::to_value(&request).unwrap();
         assert_eq!(v["webhook_url"], "https://a.test/hook");
         assert_eq!(v["webhook_auth_header_name"], "X-Hook-Secret");
         assert_eq!(v["webhook_auth_header_value"], "s3cret");

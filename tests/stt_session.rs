@@ -261,3 +261,20 @@ async fn finalize_can_declare_the_trailing_silence_already_sent() {
     let control: serde_json::Value = serde_json::from_str(got[1].to_text().unwrap()).unwrap();
     assert_eq!(control, serde_json::json!({"type": "finalize", "trailing_silence_ms": 300}));
 }
+
+/// The transcript is complete, so a server that skips the closing handshake
+/// after it has not failed.
+#[tokio::test]
+async fn a_reset_after_the_end_is_not_an_error() {
+    let (url, server) = spawn_mock(|mut ws| async move {
+        recv_text(&mut ws).await;
+        send_json(&mut ws, r#"{"tokens":[],"finished":true}"#).await;
+        vec![]
+    })
+    .await;
+    let (_sink, mut events) =
+        client_for(&url).connect_stt(&SttConfig::new("stt-rt-v6")).await.unwrap().split();
+    assert!(events.next().await.unwrap().unwrap().finished);
+    assert!(events.next().await.is_none());
+    let _ = server.await.unwrap();
+}

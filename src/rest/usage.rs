@@ -79,18 +79,23 @@ pub struct UsageLogEntry {
     pub input_text_tokens: u64,
     pub input_audio_tokens: u64,
     pub input_agent_text_tokens: u64,
+    pub input_recognition_context_tokens: u64,
     pub input_audio_duration_ms: u64,
     pub output_text_tokens: u64,
     pub output_audio_tokens: u64,
     pub output_audio_duration_ms: u64,
+    /// Connected time, for what is billed by it, such as an interaction.
+    pub duration_ms: u64,
     pub cost_usd: String,
     pub input_cost_usd: String,
     pub input_text_cost_usd: String,
     pub input_audio_cost_usd: String,
     pub input_agent_text_cost_usd: String,
+    pub input_recognition_context_cost_usd: String,
     pub output_cost_usd: String,
     pub output_text_cost_usd: String,
     pub output_audio_cost_usd: String,
+    pub duration_cost_usd: String,
 }
 
 /// Daily usage for one model, or for all models when `model` is `None`.
@@ -123,6 +128,7 @@ pub struct UsageSummaryEntry {
     pub total_input_text_tokens: u64,
     pub total_input_audio_tokens: u64,
     pub total_input_agent_text_tokens: u64,
+    pub total_input_recognition_context_tokens: u64,
     pub total_input_audio_duration_ms: u64,
     pub total_output_text_tokens: u64,
     pub total_output_audio_tokens: u64,
@@ -133,6 +139,7 @@ pub struct UsageSummaryEntry {
     pub input_text_tokens: Vec<u64>,
     pub input_audio_tokens: Vec<u64>,
     pub input_agent_text_tokens: Vec<u64>,
+    pub input_recognition_context_tokens: Vec<u64>,
     pub input_audio_duration_ms: Vec<u64>,
     pub output_text_tokens: Vec<u64>,
     pub output_audio_tokens: Vec<u64>,
@@ -158,6 +165,7 @@ pub struct UsageSummary {
 pub struct ConcurrencyCounts {
     pub transcribe_concurrent: u32,
     pub tts_concurrent: u32,
+    pub interaction_concurrent: u32,
 }
 
 /// Configured concurrency limits. `None` means unlimited.
@@ -167,6 +175,7 @@ pub struct ConcurrencyCounts {
 pub struct ConcurrencyLimitValues {
     pub transcribe_concurrent: Option<u32>,
     pub tts_concurrent: Option<u32>,
+    pub interaction_concurrent: Option<u32>,
 }
 
 /// Current use and limits for one scope.
@@ -195,6 +204,7 @@ pub enum StreamKind {
     #[default]
     Stt,
     Tts,
+    Interaction,
 }
 
 /// The aggregation period of a concurrency history. It also caps how long
@@ -308,6 +318,7 @@ impl<'a> Usage<'a> {
         let kind = match kind {
             StreamKind::Stt => "stt",
             StreamKind::Tts => "tts",
+            StreamKind::Interaction => "interaction",
         };
         let request = self
             .client

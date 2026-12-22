@@ -73,17 +73,23 @@ impl WebhookAuth {
         &self.header_name
     }
 
-    pub(crate) fn expose_value(&self) -> &str {
+    pub(crate) fn value(&self) -> &SecretString {
+        &self.value
+    }
+
+    fn expose_value(&self) -> &str {
         self.value.expose_secret()
     }
 
     /// Whether the header value an incoming call presented is the secret.
     /// Pass `None` when the header was absent. The comparison takes the same
     /// time wherever the first difference is, so response timing does not
-    /// reveal how much of a guess was right.
+    /// reveal how much of a guess was right. An empty secret verifies
+    /// nothing: it means the secret was never configured.
     pub fn verify(&self, presented: Option<&str>) -> bool {
+        let secret = self.expose_value().as_bytes();
         presented.is_some_and(|presented| {
-            constant_time_eq(presented.as_bytes(), self.expose_value().as_bytes())
+            !secret.is_empty() && constant_time_eq(presented.as_bytes(), secret)
         })
     }
 
@@ -124,6 +130,7 @@ mod tests {
         assert!(!auth.verify(Some("S3cret")));
         assert!(!auth.verify(Some("")));
         assert!(!auth.verify(None), "a missing header never verifies");
+        assert!(!WebhookAuth::new(DEFAULT_HEADER, "").verify(Some("")), "nor does no secret");
     }
 
     #[test]

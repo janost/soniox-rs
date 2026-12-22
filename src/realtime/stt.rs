@@ -298,6 +298,7 @@ pub(super) struct Frame {
     pub(super) error_type: Option<String>,
     error_message: Option<String>,
     request_id: Option<String>,
+    more_info: Option<String>,
 }
 
 impl Frame {
@@ -309,6 +310,7 @@ impl Frame {
             error_type: self.error_type,
             error_message: self.error_message,
             request_id: self.request_id,
+            more_info: self.more_info,
         };
         if let Some(error) = ApiError::from_frame(error) {
             return Err(error.into());
@@ -360,7 +362,7 @@ impl SttSession {
         let (out, inbound) = match self.link {
             Link::Direct(conn) => {
                 let (sink, stream) = conn.into_split();
-                (Out::Direct(sink), Inbound::Direct(stream))
+                (Out::Direct(sink), Inbound::Direct { stream, finished: false })
             }
             Link::Driven(commands, events, cause) => {
                 (Out::Driven(commands, cause), Inbound::Driven(events))
@@ -490,7 +492,12 @@ pub struct EventStream {
 }
 
 enum Inbound {
-    Direct(WsStream),
+    Direct {
+        stream: WsStream,
+        /// The server said so, and how the connection closes after that is
+        /// not the caller's problem.
+        finished: bool,
+    },
     Driven(mpsc::UnboundedReceiver<Result<Event>>),
 }
 
@@ -506,9 +513,12 @@ impl Stream for EventStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         match &mut self.inbound {
-            Inbound::Direct(stream) => {
+            Inbound::Direct { finished: true, .. } => Poll::Ready(None),
+            Inbound::Direct { stream, finished } => {
                 let frame = ready!(poll_text(stream, cx));
-                Poll::Ready(frame.map(|text| parse_event(text?.as_str())))
+                let event = frame.map(|text| parse_event(text?.as_str()));
+                *finished = matches!(&event, Some(Ok(event)) if event.finished);
+                Poll::Ready(event)
             }
             Inbound::Driven(events) => events.poll_recv(cx),
         }

@@ -8,6 +8,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use soniox::{Client, Error, Event, EventStream, SttConfig};
 use support::{ServerWs, recv_text, send_json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -33,6 +34,18 @@ impl Server {
             .expect("the client dialled")
             .unwrap();
         tokio_tungstenite::accept_async(tcp).await.unwrap()
+    }
+
+    /// Answer one dial with a bare HTTP status instead of a websocket.
+    async fn refuse(&self, status: &str) {
+        let (mut tcp, _) = tokio::time::timeout(WAIT, self.listener.accept())
+            .await
+            .expect("the client dialled")
+            .unwrap();
+        let _ = tcp.read(&mut [0; 4096]).await;
+        let reply = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        tcp.write_all(reply.as_bytes()).await.unwrap();
+        let _ = tcp.shutdown().await;
     }
 
     /// Accept the session, read its config, and hand it the token.
@@ -269,4 +282,102 @@ async fn both_halves_report_why_the_server_ended_the_stream() {
     let error = tokio::time::timeout(WAIT, writing).await.unwrap().unwrap();
     assert_eq!(error.api().map(|e| e.code), Some(503), "{error:?}");
     serving.await.unwrap();
+}
+
+/// The seq check drops what a takeover repeats. The end must get past it, or
+/// the finished stream is dialled again and reported as lost.
+#[tokio::test]
+async fn the_end_counts_whatever_it_is_numbered() {
+    let server = Server::start().await;
+    let client = Client::new("sk-test").with_stt_url(url::Url::parse(&server.url).unwrap());
+    let serving = tokio::spawn(async move {
+        let (mut ws, _) = server.open().await;
+        send_json(&mut ws, r#"{"seq":7,"tokens":[{"text":"a","is_final":true}]}"#).await;
+        send_json(&mut ws, r#"{"seq":1,"tokens":[],"finished":true}"#).await;
+        next_frame(&mut ws).await
+    });
+
+    let (_sink, mut events) = client.connect_stt(&config()).await.unwrap().split();
+    assert_eq!(text(&next(&mut events).await.unwrap().unwrap()), "a");
+    assert!(next(&mut events).await.unwrap().unwrap().finished);
+    assert!(next(&mut events).await.is_none());
+    assert!(serving.await.unwrap().unwrap().is_close());
+}
+
+/// A full connection limit passes, so it costs an attempt and not the stream.
+/// Any other refusal is final.
+#[tokio::test]
+async fn a_takeover_refused_for_a_full_limit_is_tried_again() {
+    let server = Server::start().await;
+    let client = Client::new("sk-test").with_stt_url(url::Url::parse(&server.url).unwrap());
+    let serving = tokio::spawn(async move {
+        let (ws, _) = server.open().await;
+        drop(ws);
+        server.refuse("429 Too Many Requests").await;
+        let reply = r#"{"type":"reconnected","reconnect_token":"token-2","last_request":0}"#;
+        drop(take_over(&server, "token-1", 0, reply).await);
+        server.refuse("403 Forbidden").await;
+    });
+
+    let (_sink, mut events) = client.connect_stt(&config()).await.unwrap().split();
+    assert!(next(&mut events).await.unwrap().unwrap().reconnected);
+    let error = next(&mut events).await.unwrap().expect_err("a 403 ends it");
+    assert_eq!(error.api().map(|e| e.code), Some(403), "{error:?}");
+    assert!(!error.is_retryable());
+    serving.await.unwrap();
+}
+
+/// A session closed while its connection is down is ended on a new one, and a
+/// server slow to answer that connection still gets the close.
+#[tokio::test]
+async fn a_stranded_stream_is_closed_even_when_the_answer_is_late() {
+    let server = Server::start().await;
+    let client = Client::new("sk-test").with_stt_url(url::Url::parse(&server.url).unwrap());
+    let (presented_tx, presented) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(async move {
+        let (ws, _) = server.open().await;
+        drop(ws);
+        let mut second = server.accept().await;
+        recv_text(&mut second).await;
+        presented_tx.send(()).unwrap();
+        // The last word on the stream, presented on a third connection.
+        let mut third = server.accept().await;
+        recv_text(&mut third).await;
+        next_frame(&mut third).await
+    });
+
+    let session = client.connect_stt(&config()).await.unwrap().split();
+    presented.await.unwrap();
+    drop(session);
+    match serving.await.unwrap() {
+        Some(Message::Close(Some(frame))) => assert_eq!(frame.code, CloseCode::Normal),
+        other => panic!("expected the 1000 close, got {other:?}"),
+    }
+}
+
+/// Giving up on a stream the server keeps handing back has to end it there
+/// too, or it runs on, billed, beside the session that replaces it.
+#[tokio::test]
+async fn a_stream_given_up_on_is_ended_first() {
+    let server = Server::start().await;
+    let client = Client::new("sk-test").with_stt_url(url::Url::parse(&server.url).unwrap());
+    let serving = tokio::spawn(async move {
+        let (ws, _) = server.open().await;
+        drop(ws);
+        let reply = r#"{"type":"reconnected","reconnect_token":"token-1","last_request":0}"#;
+        for _ in 0..5 {
+            drop(take_over(&server, "token-1", 0, reply).await);
+        }
+        let mut last = take_over(&server, "token-1", 0, reply).await;
+        next_frame(&mut last).await
+    });
+
+    let (_sink, mut events) = client.connect_stt(&config()).await.unwrap().split();
+    let lost = loop {
+        if let Err(error) = next(&mut events).await.expect("an error before the end") {
+            break error;
+        }
+    };
+    assert!(matches!(lost, Error::StreamLost(_)), "{lost:?}");
+    assert!(serving.await.unwrap().is_some_and(|frame| frame.is_close()));
 }

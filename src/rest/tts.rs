@@ -9,6 +9,10 @@ use crate::realtime::tts::{MAX_TEXT_CHARS, TtsAudioFormat};
 use crate::types::is_false;
 
 /// One piece of text to synthesize over REST.
+///
+/// The server stops at two minutes of audio and ends the response there as if
+/// it were complete, because the `200` has already gone out. Split longer text,
+/// well before [`MAX_TEXT_CHARS`], or use the websocket.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct TtsRequest {
