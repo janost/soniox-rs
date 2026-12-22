@@ -39,8 +39,13 @@ pub(crate) type WsStream = SplitStream<Ws>;
 pub(crate) fn ensure_crypto_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // Deprecated since rustls 0.23.48 for having no post-quantum key
+        // exchange. The alternative, aws-lc-rs, needs a C toolchain, and an
+        // application that wants it can install it before the first client.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
         // Errors only when a provider is already installed, which is fine.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = provider.install_default();
     });
 }
 
