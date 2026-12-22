@@ -8,7 +8,8 @@ Status: pre-1.0. The API can change between commits, so pin a `rev` if that matt
 
 - Realtime speech-to-text over a websocket, with translation, diarization, endpoint detection and agent text input.
 - Realtime text-to-speech, one stream per connection or up to five multiplexed on one.
-- The REST API: files, asynchronous transcriptions, models, text-to-speech, voice cloning and the shared voice catalogue, temporary API keys, usage and concurrency, organization administration.
+- Omnio, the Soniox voice conversation model: a live session with speech both ways, typed text, application state, events and tool calls.
+- The REST API: files, asynchronous transcriptions, models, text-to-speech, voice cloning and the shared voice catalogue, stored interactions, temporary API keys, usage and concurrency, organization administration.
 - Helpers: token segmentation into segments and utterances, webhook verification, the supported language table.
 
 Async only, on tokio. TLS is rustls with the `ring` provider. Needs Rust 1.98 or later.
@@ -90,6 +91,57 @@ while let Some(chunk) = session.next_audio().await {
 
 `client.connect_tts_multi()` opens a connection that carries several streams; `open_stream` returns a handle per stream and events are routed by stream id.
 
+## Omnio
+
+An interaction is one connection that carries the whole conversation. The user's audio goes up all the time, and Omnio's speech, captions and tool calls come down.
+
+```rust
+use soniox::{Client, FunctionTool, InteractionConfig, InteractionMessage, DEFAULT_INTERACTION_MODEL};
+
+let config = InteractionConfig::new(DEFAULT_INTERACTION_MODEL, "Emma", "You are the assistant of a notes app.")
+    .with_typing(true)
+    .with_tool(FunctionTool::new("read_notes", "Read today's notes.", serde_json::json!({
+        "type": "object", "properties": {},
+    })));
+
+let session = client.connect_interaction(&config).await?;
+let ready = session.ready().clone(); // the audio formats to record and play in
+let (mut sink, mut stream) = session.split();
+
+loop {
+    tokio::select! {
+        Some(chunk) = microphone.recv() => sink.send_audio(chunk).await?,
+        Some((output, played, done)) = player.positions.recv() => {
+            sink.report_position(output, played, done).await?;
+        }
+        message = stream.next() => match message {
+            None => break,
+            Some(message) => match message? {
+                InteractionMessage::AgentOutputAudio { output_index, audio, .. } => {
+                    player.queue(output_index, audio);
+                }
+                InteractionMessage::AgentOutputEnd { output_index } => player.finish(output_index),
+                InteractionMessage::AgentOutputCancel { output_index, .. } => player.stop(output_index),
+                InteractionMessage::UserInput { text, .. } => println!("> {text}"),
+                InteractionMessage::ToolCall(call) => {
+                    let notes = read_notes();
+                    sink.send_tool_result(&call.call_id, Ok(&notes)).await?;
+                }
+                _ => {}
+            },
+        }
+    }
+}
+```
+
+- Send audio for the whole interaction, silence included. Omnio listens while it speaks.
+- Report the playback position about every 250 ms, and once with `done` when an output has played out or was stopped. Without it Omnio assumes that the user heard nothing.
+- Read messages without pause. The server ends an interaction whose client leaves 150 of them waiting, so run slow tools in a task of their own.
+- `sink.stop()` ends the interaction. A dropped connection ends it too, and `client.resume_interaction` continues the conversation in a new one.
+- Soniox bills the connected time, and keeps the transcript for 30 days unless you call `client.interactions().delete(&id)`.
+
+A backend can create an interaction for another client with `client.interactions().create(..)`. The client joins with `InteractionSession::join`, which needs only the URL and the single-use key.
+
 ## Asynchronous transcription
 
 ```rust
@@ -111,9 +163,9 @@ jobs.destroy(&job.id).await?; // the job and its uploaded file
 
 ## Configuration
 
-`Client::new(key)` targets the US region. `with_region(Region::Eu)` switches the whole host family; `with_stt_url`, `with_tts_url`, `with_api_url` and `with_tts_api_url` override single endpoints, for a proxy or a test server. A key issued in one region is rejected by every other region's hosts.
+`Client::new(key)` targets the US region. `with_region(Region::Eu)` switches the whole host family; `with_stt_url`, `with_tts_url`, `with_interactions_url`, `with_api_url` and `with_tts_api_url` override single endpoints, for a proxy or a test server. A key issued in one region is rejected by every other region's hosts.
 
-`Client::from_env()` reads the same variables as the official SDKs: `SONIOX_API_KEY`, `SONIOX_REGION`, `SONIOX_BASE_DOMAIN`, `SONIOX_API_BASE_URL`, `SONIOX_WS_URL`, `SONIOX_TTS_API_URL`, `SONIOX_TTS_WS_URL`.
+`Client::from_env()` reads the same variables as the official SDKs: `SONIOX_API_KEY`, `SONIOX_REGION`, `SONIOX_BASE_DOMAIN`, `SONIOX_API_BASE_URL`, `SONIOX_WS_URL`, `SONIOX_TTS_API_URL`, `SONIOX_TTS_WS_URL`, `SONIOX_INTERACTIONS_WS_URL`.
 
 `with_timeouts` sets three budgets: `connect` (10 s), `request` for an ordinary REST round trip (60 s), and `transfer` for uploads and generated audio (15 min).
 
@@ -133,6 +185,9 @@ The API key is held as a `secrecy::SecretString` and only ever sent in an `Autho
 - No `delete_all` / `destroy_all`. Mass deletion is `list_all()` plus `delete()`, written out where it is used.
 - No one-call `transcribe_and_wait`. The four steps are separate so each can be retried and timed on its own.
 - Client-side range checks are limited to what the server reports badly (a raw audio format without a sample rate, text over the size limit) and to `idle_timeout_ms`, which paces the reconnect pings. Model-dependent ranges are left to the server, which names the offending field.
+- No WebRTC client for Omnio. `CreateInteraction::with_transport` still creates such an interaction for a browser.
+- No simulated playback, player or UI helpers for Omnio. Report the position from the player that plays the audio.
+- No signed tokens for webhook tools. Authenticate the calls with a header of your own.
 - Reconnect has no separate `resuming` or `resumed` events. A repaired drop is one event with `reconnected` set.
 
 ## Development

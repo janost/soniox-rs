@@ -4,11 +4,13 @@ use std::time::Duration;
 
 use futures_util::TryStreamExt;
 use soniox::rest::{
-    ApiKeyPermission, ConcurrentStreamsPeriod, SharedVoiceFilter, StreamKind,
-    TemporaryApiKeyRequest, TemporaryApiKeyUsage, UsageLogsQuery, VoiceGender,
+    ApiKeyPermission, ConcurrentStreamsPeriod, CreateInteraction, InteractionTransport,
+    ResumeInteraction, SharedVoiceFilter, StreamKind, TemporaryApiKeyRequest, TemporaryApiKeyUsage,
+    TranscriptSort, UsageLogsQuery, VoiceGender,
 };
 use soniox::{
-    ApiErrorKind, Client, CreateTranscription, Error, FileId, Timeouts, TranscriptionId,
+    ApiErrorKind, Client, CreateTranscription, EndReason, Error, FileId, InteractionConfig,
+    InteractionId, Opening, ResumeConfig, Timeouts, TranscriptItem, TranscriptionId,
     TranscriptionStatus, TtsRequest, Upload, VoiceId, WaitOptions,
 };
 use support::http::{Reply, serve};
@@ -316,6 +318,105 @@ async fn cloning_a_voice_uploads_the_clip_with_its_name() {
 /// Pins the method and path of every endpoint not exercised above. The
 /// replies are empty objects: response types decode leniently, so this is
 /// about routing alone.
+#[tokio::test]
+async fn an_interaction_is_created_and_resumed_for_another_client() {
+    let grant = r#"{"interaction_id":"i-1","model":"omnio-v1","ws_url":"wss://x.test/?interaction_id=i-1",
+        "temp_api_key":"temp:abc","max_duration_ms":3600000,"expires_at":"2026-12-22T10:00:00Z"}"#;
+    let (base, server) = serve(vec![Reply::json(grant), Reply::json(grant)]).await;
+    let client = client_for(&base);
+
+    let config = InteractionConfig::new("omnio-v1", "Emma", "You help.");
+    let request = CreateInteraction::new(config)
+        .with_transport(InteractionTransport::Webrtc)
+        .with_connect_timeout_ms(5_000);
+    let created = client.interactions().create(&request).await.unwrap();
+    assert_eq!(created.interaction_id, InteractionId::from("i-1"));
+    assert_eq!(created.ws_url, "wss://x.test/?interaction_id=i-1");
+
+    let config = ResumeConfig::new().with_opening(Opening::agent());
+    let id = InteractionId::from("i-0");
+    client.interactions().resume(&id, &ResumeInteraction::new(config)).await.unwrap();
+
+    let requests = server.await.unwrap();
+    assert_eq!(requests[0].line(), "POST /v1/interactions");
+    assert_eq!(
+        requests[0].json(),
+        serde_json::json!({
+            "model": "omnio-v1", "voice": "Emma", "instructions": "You help.",
+            "transport": "webrtc", "connect_timeout_ms": 5000,
+        })
+    );
+    assert_eq!(requests[1].line(), "POST /v1/interactions/i-0/resume");
+    assert_eq!(requests[1].json(), serde_json::json!({"opening": {"mode": "agent"}}));
+}
+
+#[tokio::test]
+async fn stored_interactions_are_listed_read_and_deleted() {
+    let ended = r#"{"interaction_id":"i-1","status":"completed","end_reason":"client_stop","duration_ms":4200}"#;
+    let (base, server) = serve(vec![
+        Reply::json(&format!(r#"{{"interactions":[{ended}],"next_page_cursor":null}}"#)),
+        Reply::json(&ended.replace('}', r#","config":{"voice":"Emma"}}"#)),
+        Reply::json(
+            r#"{"transcript":[{"type":"user_input","text":"Hi."}],"next_page_cursor":"c-2"}"#,
+        ),
+        Reply::json(r#"{"transcript":[{"type":"agent_output","text":"Hello."}]}"#),
+        Reply::json(r#"{"transcript":[]}"#),
+        Reply::status(204, ""),
+        Reply::status(204, ""),
+    ])
+    .await;
+    let client = client_for(&base);
+    let interactions = client.interactions();
+    let id = InteractionId::from("i-1");
+
+    let listed: Vec<_> = interactions.list_all().try_collect().await.unwrap();
+    assert_eq!(
+        (listed[0].end_reason, listed[0].duration_ms),
+        (Some(EndReason::ClientStop), Some(4200))
+    );
+    assert_eq!(interactions.get(&id).await.unwrap().config.unwrap()["voice"], "Emma");
+    let transcript: Vec<_> = interactions.transcript_all(&id).try_collect().await.unwrap();
+    assert_eq!(
+        transcript,
+        [
+            TranscriptItem::UserInput { text: "Hi.".into(), typed: false },
+            TranscriptItem::AgentOutput { text: "Hello.".into() },
+        ]
+    );
+    interactions.transcript(&id, TranscriptSort::NewestFirst, Some(5), None).await.unwrap();
+    interactions.delete(&id).await.unwrap();
+    interactions.delete_and_detach(&id).await.unwrap();
+
+    let lines: Vec<_> = server.await.unwrap().iter().map(|r| r.line()).collect();
+    assert_eq!(
+        lines,
+        [
+            "GET /v1/interactions",
+            "GET /v1/interactions/i-1",
+            "GET /v1/interactions/i-1/transcript?sort=sequence_asc",
+            "GET /v1/interactions/i-1/transcript?sort=sequence_asc&cursor=c-2",
+            "GET /v1/interactions/i-1/transcript?sort=sequence_desc&limit=5",
+            "DELETE /v1/interactions/i-1",
+            "DELETE /v1/interactions/i-1?detach_continuations=true",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn interaction_models_come_with_their_voices_and_languages() {
+    let (base, server) = serve(vec![Reply::json(
+        r#"{"models":[{"id":"omnio-v1","name":"Omnio v1","supports_voice_cloning":true,
+            "voices":[{"id":"Emma","description":"Offhand British delivery.","gender":"female",
+                       "age":"young","accent":"british","use_case":["conversational"],"style":["bright"]}],
+            "languages":[{"code":"hu","name":"Hungarian"}]}]}"#,
+    )])
+    .await;
+    let models = client_for(&base).models().list_interaction().await.unwrap();
+    assert_eq!(models[0].voices[0].gender, VoiceGender::Female);
+    assert_eq!(models[0].languages[0].code, "hu");
+    assert_eq!(server.await.unwrap()[0].line(), "GET /v1/interaction-models");
+}
+
 #[tokio::test]
 async fn every_remaining_endpoint_is_routed_to_its_documented_path() {
     let start = chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z").unwrap().to_utc();

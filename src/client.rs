@@ -6,12 +6,15 @@ use url::Url;
 
 use crate::endpoint::{Endpoints, Region, strip_version_segment};
 use crate::error::{Error, Result};
+use crate::interaction::{InteractionConfig, ResumeConfig};
+use crate::realtime::interaction::{InteractionSession, Start};
 use crate::realtime::resume::Resume;
 use crate::realtime::stt::{SttConfig, SttSession};
 use crate::realtime::tts::{TtsConfig, TtsSession};
 use crate::realtime::tts_multi::TtsConnection;
 use crate::realtime::{Connection, ensure_crypto_provider};
 use crate::rest;
+use crate::types::InteractionId;
 
 /// How long the client waits before giving up on the network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,8 +76,8 @@ impl Client {
     ///
     /// `SONIOX_API_KEY` is required. `SONIOX_REGION` or `SONIOX_BASE_DOMAIN`
     /// select the host family, and `SONIOX_API_BASE_URL`, `SONIOX_WS_URL`,
-    /// `SONIOX_TTS_API_URL` and `SONIOX_TTS_WS_URL` each override one
-    /// endpoint.
+    /// `SONIOX_TTS_API_URL`, `SONIOX_TTS_WS_URL` and
+    /// `SONIOX_INTERACTIONS_WS_URL` each override one endpoint.
     pub fn from_env() -> Result<Self> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
@@ -111,6 +114,9 @@ impl Client {
         if let Some(tts_ws) = url("SONIOX_TTS_WS_URL")? {
             endpoints.tts_ws = tts_ws;
         }
+        if let Some(interactions_ws) = url("SONIOX_INTERACTIONS_WS_URL")? {
+            endpoints.interactions_ws = interactions_ws;
+        }
         Ok(Self::new(api_key).with_endpoints(endpoints))
     }
 
@@ -133,6 +139,12 @@ impl Client {
     /// Override the realtime text-to-speech websocket.
     pub fn with_tts_url(mut self, url: Url) -> Self {
         self.endpoints.tts_ws = url;
+        self
+    }
+
+    /// Override the Omnio interactions websocket.
+    pub fn with_interactions_url(mut self, url: Url) -> Self {
+        self.endpoints.interactions_ws = url;
         self
     }
 
@@ -203,6 +215,35 @@ impl Client {
         Ok(TtsConnection::new(self.connect(&self.endpoints.tts_ws).await?))
     }
 
+    /// Start an Omnio interaction and wait until it is running.
+    pub async fn connect_interaction(
+        &self,
+        config: &InteractionConfig,
+    ) -> Result<InteractionSession> {
+        config.validate()?;
+        self.start_interaction(Start::Create(config)).await
+    }
+
+    /// Continue an ended interaction in a new one, which gets an id of its
+    /// own. Omnio keeps everything it knew of the conversation.
+    pub async fn resume_interaction(
+        &self,
+        id: &InteractionId,
+        config: &ResumeConfig,
+    ) -> Result<InteractionSession> {
+        self.start_interaction(Start::Resume { interaction_id: id, config }).await
+    }
+
+    async fn start_interaction(&self, start: Start<'_>) -> Result<InteractionSession> {
+        let conn = self.connect(&self.endpoints.interactions_ws).await?;
+        InteractionSession::open(conn, Some(start), self.timeouts.request).await
+    }
+
+    /// Omnio interactions over REST: created for other clients, or stored.
+    pub fn interactions(&self) -> rest::Interactions<'_> {
+        rest::Interactions::new(self)
+    }
+
     /// Uploaded audio files.
     pub fn files(&self) -> rest::Files<'_> {
         rest::Files::new(self)
@@ -213,7 +254,7 @@ impl Client {
         rest::Transcriptions::new(self)
     }
 
-    /// The speech-to-text and text-to-speech models the key can use.
+    /// The speech-to-text, text-to-speech and Omnio models the key can use.
     pub fn models(&self) -> rest::Models<'_> {
         rest::Models::new(self)
     }
@@ -348,11 +389,13 @@ mod tests {
             ("SONIOX_REGION", "EU"),
             ("SONIOX_API_BASE_URL", "https://proxy.test/soniox/v1"),
             ("SONIOX_TTS_WS_URL", "ws://127.0.0.1:9/tts"),
+            ("SONIOX_INTERACTIONS_WS_URL", "ws://127.0.0.1:9/omnio"),
         ])
         .unwrap();
         assert_eq!(c.endpoints().api.as_str(), "https://proxy.test/soniox/");
         assert_eq!(c.stt_url().as_str(), "wss://stt-rt.eu.soniox.com/transcribe-websocket");
         assert_eq!(c.tts_url().as_str(), "ws://127.0.0.1:9/tts");
+        assert_eq!(c.endpoints().interactions_ws.as_str(), "ws://127.0.0.1:9/omnio");
         assert_eq!(c.endpoints().tts_api.as_str(), "https://tts-rt.eu.soniox.com/");
     }
 

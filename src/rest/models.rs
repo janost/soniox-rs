@@ -2,7 +2,7 @@ use reqwest::Method;
 use serde::Deserialize;
 
 use super::json;
-use super::voices::VoiceGender;
+use super::voices::{SharedVoice, VoiceGender};
 use crate::Client;
 use crate::error::Result;
 
@@ -98,6 +98,18 @@ pub struct TtsModel {
     pub supports_silence_reduction: bool,
 }
 
+/// An Omnio model, with the voices and languages to configure it with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct InteractionModel {
+    pub id: String,
+    pub name: String,
+    pub voices: Vec<SharedVoice>,
+    pub supports_voice_cloning: bool,
+    pub languages: Vec<Language>,
+}
+
 #[derive(Deserialize)]
 struct ModelList<T> {
     #[serde(default = "Vec::new")]
@@ -125,6 +137,13 @@ impl<'a> Models<'a> {
     pub async fn list_tts(&self) -> Result<Vec<TtsModel>> {
         let list: ModelList<TtsModel> =
             json(self.client.request(Method::GET, &["tts-models"])?).await?;
+        Ok(list.models)
+    }
+
+    /// The Omnio models and their voices.
+    pub async fn list_interaction(&self) -> Result<Vec<InteractionModel>> {
+        let list: ModelList<InteractionModel> =
+            json(self.client.request(Method::GET, &["interaction-models"])?).await?;
         Ok(list.models)
     }
 }

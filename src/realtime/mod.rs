@@ -1,6 +1,7 @@
-//! The realtime websocket APIs: speech-to-text sessions and text-to-speech
-//! streams. This module holds the connect and framing plumbing they share.
+//! The realtime websocket APIs: speech-to-text sessions, text-to-speech
+//! streams and Omnio interactions. This module holds the connect and framing plumbing they share.
 
+pub mod interaction;
 pub(crate) mod resume;
 pub mod stt;
 pub mod tts;
@@ -60,7 +61,7 @@ fn request_for(url: &Url, api_key: &str) -> Result<Request<()>> {
     Ok(request)
 }
 
-/// An open realtime websocket, before it is specialised into STT or TTS.
+/// An open realtime websocket, before it is specialised into one of the APIs.
 pub(crate) struct Connection {
     ws: Ws,
 }

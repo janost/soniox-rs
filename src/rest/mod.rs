@@ -1,5 +1,6 @@
 //! The REST API: files, asynchronous transcriptions, models, text-to-speech,
-//! voices, temporary keys, usage and organization administration.
+//! voices, Omnio interactions, temporary keys, usage and organization
+//! administration.
 //!
 //! Each resource is a handle borrowed from the [`Client`](crate::Client):
 //! `client.files()`, `client.transcriptions()` and so on.
@@ -10,6 +11,7 @@
 
 mod auth;
 mod files;
+mod interactions;
 mod models;
 mod organization;
 mod transcriptions;
@@ -30,8 +32,13 @@ use serde::de::DeserializeOwned;
 
 pub use auth::{Auth, TemporaryApiKey, TemporaryApiKeyRequest, TemporaryApiKeyUsage};
 pub use files::{File, Files};
+pub use interactions::{
+    CreateInteraction, IceServer, Interaction, InteractionGrant, InteractionStatus,
+    InteractionTransport, Interactions, ResumeInteraction, TranscriptSort,
+};
 pub use models::{
-    Language, Model, Models, TranscriptionMode, TranslationTarget, TtsModel, TtsVoice,
+    InteractionModel, Language, Model, Models, TranscriptionMode, TranslationTarget, TtsModel,
+    TtsVoice,
 };
 pub use organization::{
     ApiKeyPermission, CreatedProjectApiKey, MonthlyUsage, Organization, OrganizationBalance,

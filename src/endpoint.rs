@@ -49,6 +49,11 @@ impl Region {
     pub fn tts_rest_url(self) -> Url {
         Endpoints::from(self).tts_api
     }
+
+    /// Websocket endpoint for Omnio interactions.
+    pub fn interactions_websocket_url(self) -> Url {
+        Endpoints::from(self).interactions_ws
+    }
 }
 
 impl FromStr for Region {
@@ -65,7 +70,7 @@ impl FromStr for Region {
     }
 }
 
-/// The four hosts a client talks to. Built from a [`Region`] in the normal
+/// The hosts a client talks to. Built from a [`Region`] in the normal
 /// case; each URL can be replaced to point at a proxy or a test server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoints {
@@ -77,10 +82,12 @@ pub struct Endpoints {
     pub tts_api: Url,
     /// Realtime text-to-speech websocket.
     pub tts_ws: Url,
+    /// Omnio interactions websocket.
+    pub interactions_ws: Url,
 }
 
 impl Endpoints {
-    /// Derive all four URLs from a base domain, e.g. `eu.soniox.com` or the
+    /// Derive every URL from a base domain, e.g. `eu.soniox.com` or the
     /// domain of a private deployment.
     pub fn for_base_domain(domain: &str) -> Result<Self> {
         let parse = |raw: String| {
@@ -92,6 +99,9 @@ impl Endpoints {
             stt_ws: parse(format!("wss://stt-rt.{domain}/transcribe-websocket"))?,
             tts_api: parse(format!("https://tts-rt.{domain}/"))?,
             tts_ws: parse(format!("wss://tts-rt.{domain}/tts-websocket"))?,
+            interactions_ws: parse(format!(
+                "wss://interactions-rt.{domain}/v1/interactions-websocket"
+            ))?,
         })
     }
 
@@ -160,6 +170,14 @@ mod tests {
         assert_eq!(
             Region::In.tts_websocket_url().as_str(),
             "wss://tts-rt.in.soniox.com/tts-websocket"
+        );
+        assert_eq!(
+            Region::Us.interactions_websocket_url().as_str(),
+            "wss://interactions-rt.soniox.com/v1/interactions-websocket"
+        );
+        assert_eq!(
+            Region::Eu.interactions_websocket_url().as_str(),
+            "wss://interactions-rt.eu.soniox.com/v1/interactions-websocket"
         );
         assert_eq!(Region::Us.rest_url().as_str(), "https://api.soniox.com/");
         assert_eq!(Region::Eu.rest_url().as_str(), "https://api.eu.soniox.com/");

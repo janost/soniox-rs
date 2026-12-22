@@ -143,6 +143,20 @@ impl ApiError {
         }
     }
 
+    /// Decode the `error` message of an interaction, which carries the REST
+    /// error's details under websocket field names.
+    pub(crate) fn from_interaction_frame(raw: &str) -> Result<Self> {
+        let wire: WireError = serde_json::from_str(raw)?;
+        Ok(Self {
+            code: wire.error_code.unwrap_or(0),
+            error_type: wire.error_type,
+            message: wire.error_message.unwrap_or_else(|| "unknown error".to_owned()),
+            request_id: wire.request_id,
+            validation_errors: wire.validation_errors,
+            more_info: wire.more_info,
+        })
+    }
+
     /// Recognise a websocket error frame from its already-decoded fields.
     /// Returns `None` for an ordinary event.
     ///
@@ -193,6 +207,7 @@ pub(crate) struct FrameError {
 
 #[derive(Debug, Default, Deserialize)]
 struct WireError {
+    error_code: Option<u16>,
     error_type: Option<String>,
     message: Option<String>,
     error_message: Option<String>,

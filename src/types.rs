@@ -2,9 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Declare a request-side enum together with its wire names. `rename_all`
-/// cannot spell names like `pcm_s16le`, and a per-variant rename hides the
-/// mapping from `as_str`, so the table lives in one place instead.
+/// Declare an enum together with its wire names. `rename_all` cannot spell
+/// names like `pcm_s16le`, and a per-variant rename hides the mapping from
+/// `as_str`, so the table lives in one place instead. Decoding a name that is
+/// not in the table is an error, so use this for request values and for values
+/// the server only echoes back.
 macro_rules! wire_enum {
     (
         $(#[$meta:meta])*
@@ -36,6 +38,17 @@ macro_rules! wire_enum {
         impl serde::Serialize for $name {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Self, D::Error> {
+                match String::deserialize(deserializer)?.as_str() {
+                    $($wire => Ok(Self::$variant),)+
+                    other => Err(serde::de::Error::unknown_variant(other, &[$($wire),+])),
+                }
             }
         }
     };
@@ -88,6 +101,14 @@ id_type!(
 id_type!(
     /// Id of a cloned voice.
     VoiceId
+);
+id_type!(
+    /// Id of an Omnio interaction.
+    InteractionId
+);
+id_type!(
+    /// Id of one tool call inside an interaction.
+    ToolCallId
 );
 
 pub(crate) fn is_false(value: &bool) -> bool {
